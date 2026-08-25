@@ -1,0 +1,5 @@
+{
+    "name": "HUSB238A",
+    "version": "1.0.0",
+    "frameworks": "stm32cube"
+}

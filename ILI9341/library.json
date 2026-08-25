@@ -1,0 +1,5 @@
+{
+    "name": "ILI9341",
+    "version": "1.0.0",
+    "frameworks": "stm32cube"
+}
