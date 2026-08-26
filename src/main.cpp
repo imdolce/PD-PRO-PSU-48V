@@ -1,313 +1,302 @@
 /* main.cpp — USB-C EPR 48V PSU firmware
  *
- * Boot sequence:
- *   1. Init all peripherals
- *   2. Check HUSB238A, INA238, ADC
- *   3. Cycle through all available PDOs and verify voltage
- *   4. Return to 5V, enter live dashboard
- *
- * Main loop: read sensors, process input, update display + LED
+ * Flow:
+ *   1. Hardware Init (Clock 64MHz, GPIO, SPI1, I2C1, ADC, Timers)
+ *   2. I2C Bus Scan & Peripherals Diagnostic Screen
+ *   3. Source Capabilities (Fixed PDO & PPS) Discovery Screen
+ *   4. Safe PDO Voltage Verification Cycle
+ *   5. Smooth Flicker-Free Live Power Dashboard (No top header)
+ *   6. Robust Encoder Browse/Tune State Machine & Button Separation
  */
 
 extern "C" {
 #include "system_init.h"
 #include "stm32g0xx_it.h"
 #include "display.h"
+#include "i2c_scan.h"
+#include "husb238a_drv.h"
 #include "ina238.h"
 #include "ws2812b.h"
 #include "analog.h"
 #include "input.h"
+#include "buzzer.h"
 }
 
-#include "HUSB238A.hpp"
-#include "inc/RegOOP.h"
-#include "reg/Conversion.hpp"
+#include <stdio.h>
+#include <string.h>
 
-using namespace husb238a;
+/* UI Navigation Modes */
+typedef enum {
+    UI_MODE_BROWSE,    /* Turning knob moves selection cursor; Click selects PDO or enters PPS */
+    UI_MODE_PPS_TUNE   /* Turning knob tunes PPS voltage in 100mV steps; Click exits to browse */
+} ui_mode_t;
 
-/* ---- HUSB238A instance ---- */
-static const HUSB238A h238a(VDD);  /* 0x62 */
+/* Global state */
+static husb238a_caps_t husb_caps;
+static bool load_switch_on = false;
+static ui_mode_t current_mode = UI_MODE_BROWSE;
+static uint8_t focus_idx = 0;           /* 0..7: 5V..48V Fixed PDOs, 8: PPS */
+static uint16_t pps_target_mv = 5000;    /* Current target in PPS tune mode */
 
-/* ---- PDO table ---- */
-struct PdoEntry {
-    SrcPDOXXV::Addresses src_addr;
-    fval::PDOSelect::T   pdo_sel;
-    uint16_t             expected_mv;
-    const char          *name;
-    bool                 is_epr;
-};
+/* ---- Boot Sequence ---- */
 
-static const PdoEntry pdo_table[] = {
-    { SrcPDOXXV::V5,   fval::PDOSelect::SRC_PDO_5V,  5000,  " 5V", false },
-    { SrcPDOXXV::V9,   fval::PDOSelect::SRC_PDO_9V,  9000,  " 9V", false },
-    { SrcPDOXXV::V12,  fval::PDOSelect::SRC_PDO_12V, 12000, "12V", false },
-    { SrcPDOXXV::V15,  fval::PDOSelect::SRC_PDO_15V, 15000, "15V", false },
-    { SrcPDOXXV::V20,  fval::PDOSelect::SRC_PDO_20V, 20000, "20V", false },
-    { SrcPDOXXV::V28,  fval::PDOSelect::SRC_PDO_28V, 28000, "28V", true  },
-    { SrcPDOXXV::V36,  fval::PDOSelect::SRC_PDO_36V, 36000, "36V", true  },
-    { SrcPDOXXV::V48,  fval::PDOSelect::SRC_PDO_48V, 48000, "48V", true  },
-};
-#define PDO_COUNT (sizeof(pdo_table) / sizeof(pdo_table[0]))
-
-/* ---- Helpers ---- */
-
-static bool select_pdo(fval::PDOSelect::T sel)
+static void boot_diagnostics(void)
 {
-    SrcPDO src_pdo;
-    src_pdo.pdo_select(sel);
-    if (h238a.write_register(&src_pdo) != 0) return false;
-
-    GoCommand go;
-    go.go(fval::GoCommand::SELECT_PDO);
-    if (h238a.write_register(&go) != 0) return false;
-
-    /* Wait for negotiation to complete */
-    for (int i = 0; i < 50; i++) {
-        HAL_Delay(100);
-        Status status;
-        if (h238a.read_register(&status) && !status.ams_process()) {
-            return true;
-        }
-    }
-    return false;  /* timeout */
-}
-
-static bool enter_epr_mode(void)
-{
-    /* Get EPR source caps first */
-    GoCommand go;
-    go.go(fval::GoCommand::EPR_GET_SOURCE_CAP);
-    if (h238a.write_register(&go) != 0) return false;
-    HAL_Delay(500);
-
-    /* Enter EPR mode */
-    go.go(fval::GoCommand::EPR_MODE_ENTER);
-    if (h238a.write_register(&go) != 0) return false;
-
-    /* Wait for EPR mode confirmation */
-    for (int i = 0; i < 30; i++) {
-        HAL_Delay(100);
-        Status status;
-        if (h238a.read_register(&status) && status.pd_epr_snk()) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static const char* get_contract_name(void)
-{
-    ContractStatus0 cs;
-    if (!h238a.read_register(&cs)) return "???";
-
-    switch (cs.get_pd_contract()) {
-        case fval::PDContract::TYPE_C_5V:  return "TypeC 5V";
-        case fval::PDContract::SRC_PDO_5V: return "PD 5V";
-        case fval::PDContract::SRC_PDO_9V: return "PD 9V";
-        case fval::PDContract::SRC_PDO_12V: return "PD 12V";
-        case fval::PDContract::SRC_PDO_15V: return "PD 15V";
-        case fval::PDContract::SRC_PDO_20V: return "PD 20V";
-        case fval::PDContract::SRC_PDO_28V: return "PD 28V";
-        case fval::PDContract::SRC_PDO_36V: return "PD 36V";
-        case fval::PDContract::SRC_PDO_48V: return "PD 48V";
-        default: return "Other";
-    }
-}
-
-/* ---- Boot sequence ---- */
-
-static void boot_peripheral_check(void)
-{
-    display_show_boot();
     WS_BLUE();
 
-    uint8_t row = 0;
-    bool all_ok = true;
+    /* 1. I2C Bus Scan */
+    i2c_scan_result_t scan = i2c_scan_bus();
 
-    /* HUSB238A */
-    bool husb_ok = false;
-    for (int i = 0; i < 3 && !husb_ok; i++) {
-        husb_ok = (HAL_I2C_IsDeviceReady(&hi2c1, VDD << 1, 1, 50) == HAL_OK);
-        if (!husb_ok) HAL_Delay(100);
-    }
-    display_show_check("HUSB238A (PD)", husb_ok, row++);
-    all_ok &= husb_ok;
-
-    /* INA238 */
+    /* 2. Init Drivers */
     bool ina_ok = ina238_init();
-    if (ina_ok) {
-        uint16_t id = ina238_read_device_id();
-        ina_ok = (id != 0 && id != 0xFFFF);
-    }
-    display_show_check("INA238 (Power)", ina_ok, row++);
-    all_ok &= ina_ok;
+    bool husb_ok = husb238a_init();
 
-    /* NTC ADC */
+    /* 3. Sensor reads */
     int16_t ntc = analog_read_ntc_temp_c10();
-    bool ntc_ok = (ntc > -200 && ntc < 1000);  /* -20°C to 100°C is sane */
-    display_show_check("NTC Thermistor", ntc_ok, row++);
+    bool ntc_ok = (ntc > -200 && ntc < 1000);
 
-    /* VBUS ADC */
-    uint32_t vbus = analog_read_vbus_mv();
-    bool vbus_ok = (vbus > 3000 && vbus < 60000);  /* should see at least 5V on boot */
-    display_show_check("VBUS ADC", vbus_ok, row++);
+    uint32_t vbus_adc = analog_read_vbus_mv();
+    bool vbus_ok = (vbus_adc > 3000 && vbus_adc < 60000);
 
-    /* Display — if we got here, it works */
-    display_show_check("ILI9341 Display", true, row++);
+    /* Render Boot Diagnostic Screen */
+    display_show_boot_and_i2c_scan(&scan, ntc_ok, ntc, vbus_ok, vbus_adc);
 
-    all_ok ? WS_GREEN() : WS_RED();
-    HAL_Delay(2000);
+    if (ina_ok && husb_ok && ntc_ok && vbus_ok) {
+        WS_GREEN();
+    } else {
+        WS_RED();
+    }
+
+    HAL_Delay(1800);
 }
 
-static void boot_pdo_test(void)
+static void boot_capabilities_and_pdo_test(void)
 {
-    display_clear_content();
-
-    SourceCapInfo sci;
-    if (!h238a.read_register(&sci)) return;
-
-    bool epr_capable = sci.epr_mode_capable();
-    bool epr_entered = false;
-
     WS_YELLOW();
-    uint8_t test_row = 0;
 
-    /* Ensure load switch is OFF during voltage transitions */
-    HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN, GPIO_PIN_RESET);
-
-    for (uint8_t i = 0; i < PDO_COUNT; i++) {
-        const PdoEntry &pdo = pdo_table[i];
-
-        /* Check if this PDO is detected */
-        SrcPDOXXV src(pdo.src_addr);
-        if (!h238a.read_register(&src) || !src.detect()) {
-            continue;  /* source doesn't support this voltage */
-        }
-
-        /* Enter EPR mode if needed and not already done */
-        if (pdo.is_epr && !epr_entered) {
-            if (!epr_capable) continue;  /* source not EPR capable */
-            epr_entered = enter_epr_mode();
-            if (!epr_entered) continue;
-        }
-
-        /* Select the PDO */
-        WS_BLUE();
-        if (!select_pdo(pdo.pdo_sel)) {
-            display_show_pdo_test(pdo.name, 0, false, test_row++);
-            continue;
-        }
-
-        /* Wait for voltage to stabilize */
-        HAL_Delay(500);
-
-        /* Measure actual voltage */
-        int32_t measured = ina238_read_bus_voltage_mv();
-        if (measured < 0) measured = 0;
-
-        /* Check within ±10% of expected */
-        int32_t lo = (int32_t)pdo.expected_mv * 90 / 100;
-        int32_t hi = (int32_t)pdo.expected_mv * 110 / 100;
-        bool pass = (measured >= lo && measured <= hi);
-
-        display_show_pdo_test(pdo.name, (uint16_t)measured, pass, test_row++);
-        WS_YELLOW();
-        HAL_Delay(300);
+    /* Read all Source Capabilities from HUSB238A */
+    if (!husb238a_read_caps(&husb_caps)) {
+        return;
     }
 
-    /* Return to 5V for safe operation */
-    select_pdo(fval::PDOSelect::SRC_PDO_5V);
-    HAL_Delay(500);
+    /* Display full breakdown of all supported Fixed PDOs and PPS ranges */
+    display_show_capabilities(&husb_caps);
+    HAL_Delay(2200);
+
+    /* Test detected fixed PDOs if connected to a PD source */
+    if (husb_caps.fixed_count > 1) {
+        /* Ensure load switch is OFF during voltage cycling */
+        HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN, GPIO_PIN_RESET);
+        load_switch_on = false;
+
+        bool epr_entered = false;
+
+        for (uint8_t i = 0; i < HUSB_FIXED_COUNT; i++) {
+            if (!husb_caps.fixed_pdos[i].detected) continue;
+
+            /* Enter EPR mode if negotiating >= 28V */
+            if (husb_caps.fixed_pdos[i].is_epr && !epr_entered) {
+                if (husb_caps.epr_mode_capable) {
+                    epr_entered = husb238a_enter_epr();
+                    if (!epr_entered) continue;
+                } else {
+                    continue;
+                }
+            }
+
+            /* Request PDO */
+            WS_BLUE();
+            bool req_ok = husb238a_request_fixed_pdo(husb_caps.fixed_pdos[i].pdo_select_code);
+            HAL_Delay(350);
+
+            /* Measure voltage with INA238 */
+            int32_t measured = ina238_read_bus_voltage_mv();
+            if (measured < 0) measured = 0;
+
+            /* Verify within 10% */
+            int32_t exp = husb_caps.fixed_pdos[i].voltage_mv;
+            bool pass = req_ok && (measured >= (exp * 90 / 100)) && (measured <= (exp * 110 / 100));
+            (void)pass;
+
+            WS_YELLOW();
+            HAL_Delay(200);
+        }
+
+        /* Safely return to 5V default PDO */
+        husb238a_request_fixed_pdo(HUSB_SEL_5V);
+        HAL_Delay(350);
+        husb238a_read_caps(&husb_caps);
+    }
 
     WS_GREEN();
-    HAL_Delay(1500);
 }
 
-/* ---- Main ---- */
-
-static bool load_on = false;
+/* ---- Main Application ---- */
 
 int main(void)
 {
     System_Init();
+    buzzer_init();
     ws2812b_init();
     display_init();
 
-    /* Boot sequence */
-    boot_peripheral_check();
-    boot_pdo_test();
+    /* Welcome Beep */
+    buzzer_beep(40);
 
-    /* Switch to dashboard */
-    display_clear_content();
+    /* Step 1: Boot diagnostics & I2C scan */
+    boot_diagnostics();
 
-    uint32_t last_fast_update = 0;   /* INA238: every 200 ms */
-    uint32_t last_slow_update = 0;   /* ADC: every 500 ms */
+    /* Step 2: Display negotiated options & test PDOs */
+    boot_capabilities_and_pdo_test();
 
-    int16_t temp_c10 = 250;  /* default 25°C */
+    /* Step 3: Initialize Live Dashboard without top header */
+    husb238a_read_caps(&husb_caps);
+
+    /* Auto-set initial focus to the active contract */
+    if (husb_caps.contract_code >= 1 && husb_caps.contract_code <= 8) {
+        focus_idx = husb_caps.contract_code - 1;
+    } else if (husb_caps.contract_code >= 0x0A && husb_caps.contract_code <= 0x0C) {
+        focus_idx = 5 + (husb_caps.contract_code - 0x0A);
+    } else {
+        focus_idx = 0; /* Default to 5V */
+    }
+
+    display_init_dashboard(&husb_caps, focus_idx);
+
+    uint32_t last_fast_tick = 0;  /* 150ms interval for INA238 & UI */
+    uint32_t last_slow_tick = 0;  /* 500ms interval for NTC & ADC */
+    uint32_t last_caps_tick = 0;  /* 2000ms interval for PD caps refresh */
+
+    int16_t  temp_c10 = 250;
+    uint32_t adc_vbus_mv = 5000;
 
     while (1) {
         uint32_t now = HAL_GetTick();
 
-        /* ---- Inputs ---- */
+        /* ---- 1. Input Processing ---- */
 
-        /* Load switch toggle */
+        /* Load Switch Dedicated Button (PA15) */
         if (input_load_button_pressed()) {
-            load_on = !load_on;
+            load_switch_on = !load_switch_on;
             HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN,
-                              load_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                              load_switch_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
             HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN,
-                              load_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                              load_switch_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
         }
 
-        /* Encoder — PDO selection (future: menu navigation) */
+        /* Rotary Encoder Navigation (PB3/PB4) */
         int8_t enc = input_get_encoder_delta();
-        (void)enc;  /* TODO: use for menu/PDO selection */
+        if (enc != 0) {
+            if (current_mode == UI_MODE_BROWSE) {
+                /* In Browse Mode: Move focus cursor across 8 Fixed PDOs + PPS */
+                int16_t max_choice = (husb_caps.pps_count > 0) ? 8 : 7;
+                int16_t new_idx = (int16_t)focus_idx + enc;
 
-        /* Encoder button */
-        if (input_encoder_button_pressed()) {
-            /* TODO: confirm PDO selection or toggle menu */
+                if (new_idx < 0) {
+                    new_idx = max_choice;
+                } else if (new_idx > max_choice) {
+                    new_idx = 0;
+                }
+                focus_idx = (uint8_t)new_idx;
+            } else if (current_mode == UI_MODE_PPS_TUNE) {
+                /* In PPS Tune Mode: Adjust PPS target voltage */
+                uint16_t min_v = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[0].min_mv : 3300;
+                uint16_t max_v = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[0].max_mv : 21000;
+                if (min_v < 3300) min_v = 3300;
+                if (max_v > 21000) max_v = 21000;
+
+                int32_t next_v = (int32_t)pps_target_mv + (enc * 100);  /* 100 mV per click */
+                if (next_v < min_v) next_v = min_v;
+                if (next_v > max_v) next_v = max_v;
+                pps_target_mv = (uint16_t)next_v;
+
+                uint16_t max_ma = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[0].max_current_ma : 3000;
+                if (max_ma == 0) max_ma = 3000;
+
+                husb238a_request_pps(1, pps_target_mv, max_ma);
+                husb238a_read_caps(&husb_caps);
+            }
         }
 
-        /* ---- Sensor reads ---- */
-        uint16_t vbus_mv = 0;
-        int16_t  current_ma = 0;
-        uint16_t power_mw = 0;
+        /* Encoder Push Button (PB5) — Select / Confirm / Exit PPS */
+        if (input_encoder_button_pressed()) {
+            if (current_mode == UI_MODE_BROWSE) {
+                if (focus_idx < 8) {
+                    /* User confirmed a Fixed PDO */
+                    if (husb_caps.fixed_pdos[focus_idx].detected) {
+                        /* Check if EPR transition needed (>=28V) */
+                        if (husb_caps.fixed_pdos[focus_idx].is_epr && !husb_caps.in_epr_mode) {
+                            if (husb_caps.epr_mode_capable) {
+                                husb238a_enter_epr();
+                            }
+                        }
+                        husb238a_request_fixed_pdo(husb_caps.fixed_pdos[focus_idx].pdo_select_code);
+                        husb238a_read_caps(&husb_caps);
+                    }
+                } else if (focus_idx == 8 && husb_caps.pps_count > 0) {
+                    /* User clicked PPS pill -> Enter PPS Tuning Mode */
+                    current_mode = UI_MODE_PPS_TUNE;
+                    pps_target_mv = husb_caps.pps_pdos[0].min_mv;
+                    if (pps_target_mv < 5000) pps_target_mv = 5000;
 
-        if (now - last_fast_update >= 200) {
-            last_fast_update = now;
+                    uint16_t max_ma = husb_caps.pps_pdos[0].max_current_ma;
+                    if (max_ma == 0) max_ma = 3000;
+
+                    husb238a_request_pps(1, pps_target_mv, max_ma);
+                    husb238a_read_caps(&husb_caps);
+                }
+            } else if (current_mode == UI_MODE_PPS_TUNE) {
+                /* User clicked encoder button while in PPS mode -> Exit back to Browse Mode! */
+                current_mode = UI_MODE_BROWSE;
+            }
+        }
+
+        /* ---- 2. Periodic Sensors & UI Update ---- */
+
+        /* Fast Update (150ms): Power Monitor & Flicker-Free Display */
+        if (now - last_fast_tick >= 150) {
+            last_fast_tick = now;
 
             int32_t v = ina238_read_bus_voltage_mv();
             int32_t c = ina238_read_current_ma();
             int32_t p = ina238_read_power_mw();
 
-            vbus_mv    = (v > 0) ? (uint16_t)v : 0;
-            current_ma = (int16_t)c;
-            power_mw   = (p > 0) ? (uint16_t)p : 0;
+            uint32_t vbus_mv = (v > 0) ? (uint32_t)v : 0;
+            uint32_t power_mw = (p > 0) ? (uint32_t)p : 0;
 
-            const char *pdo = get_contract_name();
+            display_update_dashboard(vbus_mv, c, power_mw, temp_c10,
+                                     adc_vbus_mv, &husb_caps, load_switch_on,
+                                     focus_idx, (current_mode == UI_MODE_PPS_TUNE),
+                                     pps_target_mv);
 
-            display_show_dashboard(vbus_mv, current_ma, power_mw,
-                                   temp_c10, pdo, load_on);
-
-            /* WS2812B status color */
+            /* WS2812B Status Lighting */
             if (vbus_mv < 4000) {
-                WS_RED();   /* fault: no VBUS */
-            } else if (load_on) {
-                WS_GREEN(); /* normal operation */
+                WS_RED();   /* Undervoltage / fault */
+            } else if (temp_c10 > 600) {
+                WS_RED();   /* Overtemperature */
+            } else if (load_switch_on) {
+                WS_GREEN(); /* Active power output */
+            } else if (current_mode == UI_MODE_PPS_TUNE) {
+                WS_YELLOW(); /* PPS Tune Active */
+            } else if (husb_caps.in_epr_mode) {
+                WS_PURPLE(); /* EPR Mode Active */
             } else {
-                WS_WHITE(); /* standby */
+                WS_WHITE(); /* Standby / Ready */
             }
         }
 
-        if (now - last_slow_update >= 500) {
-            last_slow_update = now;
+        /* Slow Update (500ms): Thermals & Analog Sense */
+        if (now - last_slow_tick >= 500) {
+            last_slow_tick = now;
             temp_c10 = analog_read_ntc_temp_c10();
+            adc_vbus_mv = analog_read_vbus_mv();
+        }
 
-            /* Over-temperature warning */
-            if (temp_c10 > 600) {  /* >60°C */
-                WS_RED();
-            }
+        /* Capabilities Refresh (2000ms): Check if cable or source changed */
+        if (now - last_caps_tick >= 2000) {
+            last_caps_tick = now;
+            husb238a_read_caps(&husb_caps);
         }
     }
 

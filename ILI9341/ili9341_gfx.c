@@ -114,11 +114,7 @@ void ili9341_spi_tft_set_address_rect(ili9341_t *lcd,
 
 void ili9341_transmit_wait(ili9341_t *lcd)
 {
-  if (NULL == lcd)
-    { return; }
-
-  while (HAL_DMA_STATE_BUSY == HAL_DMA_GetState(lcd->spi_hal->hdmatx))
-    { continue; }
+  (void)lcd;
 }
 
 void ili9341_transmit_color(ili9341_t *lcd, uint16_t size,
@@ -127,10 +123,8 @@ void ili9341_transmit_color(ili9341_t *lcd, uint16_t size,
   if ((NULL == lcd) || (0 == size) || (NULL == color))
     { return; }
 
-  HAL_SPI_Transmit_DMA(lcd->spi_hal, (uint8_t *)color, size);
-
-  if (ibOK(wait))
-    { ili9341_transmit_wait(lcd); }
+  (void)wait;
+  HAL_SPI_Transmit(lcd->spi_hal, (uint8_t *)color, size, __SPI_MAX_DELAY__);
 }
 
 void ili9341_draw_pixel(ili9341_t *lcd, ili9341_color_t color,
@@ -141,8 +135,8 @@ void ili9341_draw_pixel(ili9341_t *lcd, ili9341_color_t color,
 
   uint16_t color_le = __LEu16(&color);
 
-  // select target region
-  ili9341_spi_tft_set_address_rect(lcd, x, y, x + 1, y + 1);
+  // select target region (single pixel)
+  ili9341_spi_tft_set_address_rect(lcd, x, y, x, y);
 
   ili9341_spi_tft_select(lcd);
 

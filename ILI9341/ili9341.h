@@ -32,7 +32,7 @@ extern "C" {
 #define __GPIO_PIN_SET__     GPIO_PIN_SET
 
 #define __SPI_MAX_DELAY__    HAL_MAX_DELAY
-#define __SPI_TX_BLOCK_MAX__ (256U) // 256 16-bit words (512 B) — ponytail: reduced for 8KB RAM
+#define __SPI_TX_BLOCK_MAX__ (512U) // 512 16-bit words (1 KiB) — fits largest font (416 words) without overflow
 
 // ------------------------------------------------------------------- macros --
 

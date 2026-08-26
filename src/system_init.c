@@ -105,6 +105,22 @@ static void GPIO_Init(void)
     HAL_GPIO_Init(LED_IND_PORT, &g);
     HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN, GPIO_PIN_RESET);
 
+    /* Buzzer PA11 — output push-pull, default OFF */
+    g.Pin   = BUZZER_PIN;
+    g.Mode  = GPIO_MODE_OUTPUT_PP;
+    g.Pull  = GPIO_NOPULL;
+    g.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(BUZZER_PORT, &g);
+    HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, GPIO_PIN_RESET);
+
+    /* WS2812B LED DIN PB8 — direct GPIO high speed output */
+    g.Pin   = WS2812B_PIN;
+    g.Mode  = GPIO_MODE_OUTPUT_PP;
+    g.Pull  = GPIO_NOPULL;
+    g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    HAL_GPIO_Init(WS2812B_PORT, &g);
+    HAL_GPIO_WritePin(WS2812B_PORT, WS2812B_PIN, GPIO_PIN_RESET);
+
     /* TFT control: CS(PA4), RST(PA6), DC(PA8) — output push-pull */
     g.Pin   = TFT_CS_PIN | TFT_RST_PIN | TFT_DC_PIN;
     g.Speed = GPIO_SPEED_FREQ_HIGH;
@@ -140,13 +156,6 @@ static void GPIO_Init(void)
     g.Pull      = GPIO_NOPULL;
     g.Speed     = GPIO_SPEED_FREQ_LOW;
     g.Alternate = GPIO_AF1_TIM3;
-    HAL_GPIO_Init(GPIOB, &g);
-
-    /* TIM16 CH1: PB8 (WS2812B, AF2) */
-    g.Pin       = GPIO_PIN_8;
-    g.Mode      = GPIO_MODE_AF_PP;
-    g.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
-    g.Alternate = GPIO_AF2_TIM16;
     HAL_GPIO_Init(GPIOB, &g);
 }
 
@@ -252,8 +261,8 @@ static void TIM16_Init(void)
     oc.OCFastMode = TIM_OCFAST_DISABLE;
     HAL_TIM_PWM_ConfigChannel(&htim16, &oc, TIM_CHANNEL_1);
 
-    /* Link DMA to TIM16 update */
-    __HAL_LINKDMA(&htim16, hdma[TIM_DMA_ID_UPDATE], hdma_tim16_ch1);
+    /* Link DMA to TIM16 CC1 */
+    __HAL_LINKDMA(&htim16, hdma[TIM_DMA_ID_CC1], hdma_tim16_ch1);
 }
 
 /* ---- TIM17: Encoder polling at 1 kHz ---- */
@@ -274,13 +283,13 @@ static void TIM17_Init(void)
     HAL_NVIC_EnableIRQ(TIM17_IRQn);
 }
 
-/* ---- DMA: Channel 1 for TIM16 update (WS2812B) ---- */
+/* ---- DMA: Channel 1 for TIM16 CH1 PWM (WS2812B) ---- */
 static void DMA_Init(void)
 {
     __HAL_RCC_DMA1_CLK_ENABLE();
 
     hdma_tim16_ch1.Instance                 = DMA1_Channel1;
-    hdma_tim16_ch1.Init.Request             = DMA_REQUEST_TIM16_UP;
+    hdma_tim16_ch1.Init.Request             = DMA_REQUEST_TIM16_CH1;
     hdma_tim16_ch1.Init.Direction           = DMA_MEMORY_TO_PERIPH;
     hdma_tim16_ch1.Init.PeriphInc           = DMA_PINC_DISABLE;
     hdma_tim16_ch1.Init.MemInc              = DMA_MINC_ENABLE;

@@ -2,6 +2,7 @@
 #include "stm32g0xx_it.h"
 #include "system_init.h"
 #include "input.h"
+#include "buzzer.h"
 
 void SysTick_Handler(void)
 {
@@ -10,10 +11,10 @@ void SysTick_Handler(void)
 
 void TIM17_IRQHandler(void)
 {
-    /* ponytail: clear flag directly, skip HAL overhead */
-    if (__HAL_TIM_GET_FLAG(&(TIM_HandleTypeDef){.Instance = TIM17}, TIM_FLAG_UPDATE)) {
-        __HAL_TIM_CLEAR_FLAG(&(TIM_HandleTypeDef){.Instance = TIM17}, TIM_FLAG_UPDATE);
+    if (TIM17->SR & TIM_SR_UIF) {
+        TIM17->SR = ~TIM_SR_UIF;
         input_poll();
+        buzzer_poll_1ms();
     }
 }
 

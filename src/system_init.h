@@ -29,6 +29,12 @@ extern DMA_HandleTypeDef  hdma_tim16_ch1;
 #define LED_IND_PIN      GPIO_PIN_12
 #define LED_IND_PORT     GPIOA
 
+#define BUZZER_PIN       GPIO_PIN_11
+#define BUZZER_PORT      GPIOA
+
+#define WS2812B_PIN      GPIO_PIN_8
+#define WS2812B_PORT     GPIOB
+
 #define TFT_CS_PIN       GPIO_PIN_4
 #define TFT_CS_PORT      GPIOA
 #define TFT_RST_PIN      GPIO_PIN_6

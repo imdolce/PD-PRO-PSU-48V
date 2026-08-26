@@ -497,11 +497,13 @@ void ili9341_spi_write_command_data(ili9341_t *lcd,
 
 static void ili9341_reset(ili9341_t *lcd)
 {
-  // the reset pin on ILI9341 is active low, so driving low temporarily will
-  // reset the device (also resets the touch screen peripheral)
-  HAL_GPIO_WritePin(lcd->reset_port, lcd->reset_pin, __GPIO_PIN_CLR__);
-  HAL_Delay(200);
+  // Reset sequence with proper settling times
   HAL_GPIO_WritePin(lcd->reset_port, lcd->reset_pin, __GPIO_PIN_SET__);
+  HAL_Delay(10);
+  HAL_GPIO_WritePin(lcd->reset_port, lcd->reset_pin, __GPIO_PIN_CLR__);
+  HAL_Delay(50);
+  HAL_GPIO_WritePin(lcd->reset_port, lcd->reset_pin, __GPIO_PIN_SET__);
+  HAL_Delay(120);
 
   // ensure both slave lines are open
   ili9341_spi_tft_release(lcd);
@@ -517,7 +519,7 @@ static void ili9341_initialize(ili9341_t *lcd)
 
   // SOFTWARE RESET
   ili9341_spi_write_command(lcd, issNONE, 0x01);
-  HAL_Delay(1000);
+  HAL_Delay(150);
 
   // POWER CONTROL A
   ili9341_spi_write_command_data(lcd, issNONE,

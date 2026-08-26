@@ -1,59 +1,83 @@
-/* ws2812b.c — WS2812B single-LED driver via TIM16 CH1 + DMA
- *
- * TIM16 runs at 64 MHz with ARR=79 → 800 kHz (1.25 µs per bit).
- * DMA writes CCR1 on each update event to produce the PWM waveform.
- *
- * WS2812B timing (at 64 MHz, 1 tick = 15.625 ns):
- *   T0H = 0.4 µs → 26 ticks
- *   T1H = 0.8 µs → 51 ticks
- *   Period = 1.25 µs → 80 ticks (ARR = 79)
- */
+/* ws2812b.c — Cycle-accurate WS2812B single-LED driver for STM32G0 @ 64MHz (PB8) */
 #include "ws2812b.h"
 #include "system_init.h"
 
-#define WS_T0H  26
-#define WS_T1H  51
-#define WS_BITS 24
-#define WS_RST  1     /* 1 trailing zero CCR to ensure line goes low */
-#define WS_TOTAL (WS_BITS + WS_RST)
-
-static uint16_t ws_buf[WS_TOTAL];
-static volatile uint8_t ws_busy = 0;
-
-/* DMA complete callback */
-void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
-{
-    if (htim->Instance == TIM16) {
-        HAL_TIM_PWM_Stop_DMA(&htim16, TIM_CHANNEL_1);
-        /* Ensure output is low after transfer */
-        __HAL_TIM_SET_COMPARE(&htim16, TIM_CHANNEL_1, 0);
-        ws_busy = 0;
-    }
-}
-
 void ws2812b_init(void)
 {
-    /* Fill reset slot */
-    ws_buf[WS_BITS] = 0;
+    /* Ensure output pin is low and settled */
+    HAL_GPIO_WritePin(WS2812B_PORT, WS2812B_PIN, GPIO_PIN_RESET);
     ws2812b_set_color(0, 0, 0);
 }
 
+__attribute__((noinline, optimize("O3")))
 void ws2812b_set_color(uint8_t r, uint8_t g, uint8_t b)
 {
     /* WS2812B expects GRB order, MSB first */
     uint32_t grb = ((uint32_t)g << 16) | ((uint32_t)r << 8) | b;
 
-    for (int i = 0; i < WS_BITS; i++) {
-        ws_buf[i] = (grb & (1UL << (23 - i))) ? WS_T1H : WS_T0H;
+    /* Disable interrupts during the ~30us transmission to prevent timing distortion */
+    __disable_irq();
+
+    /* Reset pulse low before transfer */
+    WS2812B_PORT->BSRR = (uint32_t)WS2812B_PIN << 16;
+    for (volatile uint32_t d = 0; d < 800; d++) {
+        __asm__ volatile("nop");
     }
-    ws_buf[WS_BITS] = 0;  /* reset slot */
 
-    /* Wait for any previous transfer */
-    while (ws_busy) {}
+    register uint32_t bsrr_addr = (uint32_t)&(WS2812B_PORT->BSRR);
+    register uint32_t pin_set   = (uint32_t)WS2812B_PIN;
+    register uint32_t pin_rst   = (uint32_t)WS2812B_PIN << 16;
+    register uint32_t data      = grb << 8; /* align 24 bits to MSB */
+    register uint32_t bits      = 24;
 
-    ws_busy = 1;
+    __asm__ volatile (
+        ".syntax unified                 \n"
+        "1:\n"
+        "   str  %[set], [%[bsrr]]       \n" /* Pin HIGH */
+        "   lsls %[data], %[data], #1    \n" /* MSB -> Carry */
+        "   bcs  2f                      \n" /* If bit 1 -> branch */
+        /* ---- Bit 0 (High ~300ns, Low ~700ns) ---- */
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop;               \n"
+        "   str  %[rst], [%[bsrr]]       \n" /* Pin LOW */
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop;                    \n"
+        "   b    3f                      \n"
+        /* ---- Bit 1 (High ~800ns, Low ~350ns) ---- */
+        "2:\n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop;               \n"
+        "   str  %[rst], [%[bsrr]]       \n" /* Pin LOW */
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop; nop; nop;     \n"
+        "   nop; nop; nop;               \n"
+        /* ---- Loop counter ---- */
+        "3:\n"
+        "   subs %[bits], %[bits], #1    \n"
+        "   bne  1b                      \n"
+        : [data] "+l" (data), [bits] "+l" (bits)
+        : [bsrr] "l" (bsrr_addr), [set] "l" (pin_set), [rst] "l" (pin_rst)
+        : "cc", "memory"
+    );
 
-    /* Enable main output (TIM16 is advanced timer) */
-    __HAL_TIM_MOE_ENABLE(&htim16);
-    HAL_TIM_PWM_Start_DMA(&htim16, TIM_CHANNEL_1, (uint32_t *)ws_buf, WS_TOTAL);
+    /* Reset pulse low after transfer (>100us low) to latch colors into LED */
+    WS2812B_PORT->BSRR = (uint32_t)WS2812B_PIN << 16;
+    for (volatile uint32_t d = 0; d < 800; d++) {
+        __asm__ volatile("nop");
+    }
+
+    __enable_irq();
 }
