@@ -33,8 +33,12 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
                               const husb238a_caps_t *caps,
                               bool load_on,
                               uint8_t focus_idx,
-                              bool pps_tune_active,
-                              uint16_t pps_target_mv);
+                              bool in_pps_submenu,
+                              uint8_t pps_field_idx,
+                              bool pps_field_editing,
+                              uint16_t pps_target_mv,
+                              uint16_t pps_target_ma,
+                              uint16_t pps_step_mv);
 
 #ifdef __cplusplus
 }

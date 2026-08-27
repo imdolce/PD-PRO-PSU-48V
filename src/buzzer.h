@@ -1,4 +1,4 @@
-/* buzzer.h — Non-blocking buzzer feedback driver (PA11) */
+/* buzzer.h — Resonant high-volume buzzer driver for PA11 */
 #ifndef BUZZER_H
 #define BUZZER_H
 
@@ -10,8 +10,12 @@ extern "C" {
 #include <stdbool.h>
 
 void buzzer_init(void);
+void buzzer_tone(uint16_t freq_hz, uint16_t duration_ms);
 void buzzer_beep(uint16_t duration_ms);
 void buzzer_click(void);
+void buzzer_pps_enter(void);  /* Rising chirp for entering fine-tune */
+void buzzer_pps_exit(void);   /* Falling chirp for exiting fine-tune */
+void buzzer_select(void);     /* High tone for select/unselect */
 void buzzer_poll_1ms(void);
 
 #ifdef __cplusplus

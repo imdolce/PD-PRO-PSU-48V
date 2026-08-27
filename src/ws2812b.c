@@ -81,3 +81,43 @@ void ws2812b_set_color(uint8_t r, uint8_t g, uint8_t b)
 
     __enable_irq();
 }
+
+void ws2812b_update_status(uint32_t now_ms, uint32_t vbus_mv, int32_t current_ma,
+                           int16_t temp_c10, bool is_pps_tune, bool is_epr_mode)
+{
+    /* 1. Fault Conditions: Over-Temperature (>65°C), Over-Current (>5.2A), or Under-Voltage (<4.0V) -> Flashing Red */
+    bool is_fault = (temp_c10 > 650) || (current_ma > 5200) || (vbus_mv < 4000);
+    if (is_fault) {
+        if ((now_ms / 250) & 1) {
+            ws2812b_set_color(60, 0, 0); /* Bright Red */
+        } else {
+            ws2812b_set_color(0, 0, 0);  /* OFF */
+        }
+        return;
+    }
+
+    /* 2. PPS / AVS Dynamic Tuning Mode -> Breathing / Pulsing Amber */
+    if (is_pps_tune) {
+        uint32_t phase = now_ms % 1200;
+        uint8_t bright = (phase < 600) ? (6 + (phase * 44) / 600) : (50 - ((phase - 600) * 44) / 600);
+        uint8_t r = bright;
+        uint8_t g = (bright * 5) / 8;
+        ws2812b_set_color(r, g, 0);
+        return;
+    }
+
+    /* 3. EPR High Voltage (28V — 48V) -> Solid Purple / Magenta */
+    if (is_epr_mode || vbus_mv >= 24000) {
+        ws2812b_set_color(45, 0, 45); /* Solid Purple / Magenta */
+        return;
+    }
+
+    /* 4. Mid-Voltage PD (9V — 20V) -> Solid Cyan / Green */
+    if (vbus_mv > 7000) {
+        ws2812b_set_color(0, 40, 35); /* Solid Cyan / Green */
+        return;
+    }
+
+    /* 5. Standard Voltage (<= 5V) -> Solid Blue */
+    ws2812b_set_color(0, 0, 45); /* Solid Blue */
+}

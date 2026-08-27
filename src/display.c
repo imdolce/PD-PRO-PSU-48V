@@ -1,8 +1,9 @@
-/* display.c — Professional UI for ILI9341 320x240 landscape (Flicker-Free, No Header) */
+/* display.c — Professional UI for ILI9341 320x240 landscape (JetBrains Mono/Consolas, 3x3 Table, Zero Flicker) */
 #include "display.h"
 #include "system_init.h"
 #include "ili9341.h"
 #include "ili9341_gfx.h"
+#include "fonts.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,15 +35,18 @@ static char cached_vbus[16]    = {0};
 static char cached_curr[16]    = {0};
 static char cached_pwr[16]     = {0};
 static char cached_temp[16]    = {0};
-static char cached_adc[16]     = {0};
+static char cached_vin[16]     = {0};
 static char cached_mode[24]    = {0};
-static char cached_detail[64]  = {0};
 
-static bool    cached_load_on       = false;
-static uint8_t cached_focus_idx     = 0xFF;
-static uint8_t cached_contract_code = 0xFF;
-static bool    cached_pps_tune      = false;
-static uint16_t cached_pps_mv       = 0;
+static bool     cached_load_on       = false;
+static uint8_t  cached_focus_idx     = 0xFF;
+static uint8_t  cached_contract_code = 0xFF;
+static bool     cached_pps_sub       = false;
+static uint8_t  cached_pps_field     = 0xFF;
+static bool     cached_pps_edit      = false;
+static uint16_t cached_pps_mv        = 0;
+static uint16_t cached_pps_ma        = 0;
+static uint16_t cached_pps_step      = 0;
 
 /* ---- Graphics Helpers ---- */
 
@@ -66,19 +70,18 @@ static void draw_card(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     ili9341_draw_rect(lcd, border, x, y, w, h);
 }
 
-static void draw_header(const char *title, const char *badge, ili9341_color_t badge_color)
+/* Helper to check if a specific Fixed PDO pill (0..7) is the active contract */
+static bool is_fixed_pdo_active(const husb238a_caps_t *caps, uint8_t pdo_idx)
 {
-    ili9341_fill_rect(lcd, COLOR_HEADER_BG, 0, 0, 320, 24);
-    ili9341_draw_line(lcd, COLOR_HEADER_LINE, 0, 24, 319, 24);
-
-    draw_text(8, 4, title, COLOR_WHITE, COLOR_HEADER_BG, &ili9341_font_11x18);
-
-    if (badge && strlen(badge) > 0) {
-        uint16_t badge_w = (uint16_t)(strlen(badge) * 7 + 10);
-        uint16_t badge_x = 312 - badge_w;
-        ili9341_fill_rect(lcd, badge_color, badge_x, 3, badge_w, 18);
-        draw_text(badge_x + 5, 7, badge, COLOR_WHITE, badge_color, &ili9341_font_7x10);
+    if (!caps) return false;
+    if (pdo_idx <= 4) {
+        /* Fixed 5V..20V correspond to contract codes 0x01..0x05 */
+        return (caps->contract_code == (pdo_idx + 1));
+    } else if (pdo_idx <= 7) {
+        /* Fixed EPR 28V..48V correspond to contract codes 0x0A..0x0C */
+        return (caps->contract_code == (0x0A + (pdo_idx - 5)));
     }
+    return false;
 }
 
 /* ---- Public API ---- */
@@ -111,63 +114,59 @@ void display_show_boot_and_i2c_scan(const i2c_scan_result_t *scan,
                                     bool vbus_ok, uint32_t vbus_mv)
 {
     ili9341_fill_screen(lcd, COLOR_BG);
-    draw_header("USB-C EPR PSU 48V", "BOOT INIT", COLOR_BLUE_ACCENT);
 
-    /* Card 1: I2C Bus Scan */
-    draw_card(6, 30, 308, 100, COLOR_CARD, COLOR_CARD_BORDER);
-    draw_text(14, 36, "I2C BUS SCAN (PB6/PB7 @ 400kHz)", COLOR_CYAN, COLOR_CARD, &ili9341_font_7x10);
+    /* Card 1: I2C Bus Scan (Fills y: 6 to 116) */
+    draw_card(6, 6, 308, 110, COLOR_CARD, COLOR_CARD_BORDER);
+    draw_text(14, 12, "I2C BUS SCAN (PB6/PB7 @ 400kHz)", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
 
     char buf[48];
     if (scan->count == 0) {
-        draw_text(14, 55, "No I2C devices found on bus!", COLOR_RED, COLOR_CARD, &ili9341_font_7x10);
+        draw_text(14, 34, "No I2C devices found on bus!", COLOR_RED, COLOR_CARD, &FONT_UI_SMALL);
     } else {
         for (uint8_t i = 0; i < scan->count && i < 4; i++) {
-            uint16_t y = 52 + (i * 18);
-            snprintf(buf, sizeof(buf), "[0x%02X] %-22s [ONLINE]",
+            uint16_t y = 32 + (i * 18);
+            snprintf(buf, sizeof(buf), "[0x%02X] %-20s [ONLINE]",
                      scan->devices[i].addr, scan->devices[i].name);
-            draw_text(14, y, buf, COLOR_GREEN, COLOR_CARD, &ili9341_font_7x10);
+            draw_text(14, y, buf, COLOR_GREEN, COLOR_CARD, &FONT_UI_SMALL);
         }
     }
 
-    /* Card 2: Hardware Checks */
-    draw_card(6, 136, 308, 96, COLOR_CARD, COLOR_CARD_BORDER);
-    draw_text(14, 142, "HARDWARE SENSORS & PERIPHERALS", COLOR_CYAN, COLOR_CARD, &ili9341_font_7x10);
+    /* Card 2: Hardware Checks (Fills y: 122 to 234) */
+    draw_card(6, 122, 308, 112, COLOR_CARD, COLOR_CARD_BORDER);
+    draw_text(14, 128, "HARDWARE SENSORS & STATUS", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
 
     /* NTC */
     snprintf(buf, sizeof(buf), "NTC Thermistor (PA5): %d.%d C", ntc_c10 / 10, abs(ntc_c10 % 10));
-    draw_text(14, 158, buf, ntc_ok ? COLOR_WHITE : COLOR_RED, COLOR_CARD, &ili9341_font_7x10);
-    draw_text(260, 158, ntc_ok ? "[PASS]" : "[FAIL]", ntc_ok ? COLOR_GREEN : COLOR_RED, COLOR_CARD, &ili9341_font_7x10);
+    draw_text(14, 146, buf, ntc_ok ? COLOR_WHITE : COLOR_RED, COLOR_CARD, &FONT_UI_SMALL);
+    draw_text(255, 146, ntc_ok ? "[PASS]" : "[FAIL]", ntc_ok ? COLOR_GREEN : COLOR_RED, COLOR_CARD, &FONT_UI_SMALL);
 
     /* VBUS ADC */
     snprintf(buf, sizeof(buf), "VBUS Sense ADC (PA0): %u.%02u V", (unsigned)(vbus_mv / 1000), (unsigned)((vbus_mv % 1000) / 10));
-    draw_text(14, 176, buf, vbus_ok ? COLOR_WHITE : COLOR_RED, COLOR_CARD, &ili9341_font_7x10);
-    draw_text(260, 176, vbus_ok ? "[PASS]" : "[FAIL]", vbus_ok ? COLOR_GREEN : COLOR_RED, COLOR_CARD, &ili9341_font_7x10);
+    draw_text(14, 164, buf, vbus_ok ? COLOR_WHITE : COLOR_RED, COLOR_CARD, &FONT_UI_SMALL);
+    draw_text(255, 164, vbus_ok ? "[PASS]" : "[FAIL]", vbus_ok ? COLOR_GREEN : COLOR_RED, COLOR_CARD, &FONT_UI_SMALL);
 
     /* Display & Status */
-    draw_text(14, 194, "ILI9341 TFT & WS2812B (PB8): Active", COLOR_WHITE, COLOR_CARD, &ili9341_font_7x10);
-    draw_text(260, 194, "[READY]", COLOR_GREEN, COLOR_CARD, &ili9341_font_7x10);
+    draw_text(14, 182, "ILI9341 & WS2812B (PB8): Active", COLOR_WHITE, COLOR_CARD, &FONT_UI_SMALL);
+    draw_text(255, 182, "[READY]", COLOR_GREEN, COLOR_CARD, &FONT_UI_SMALL);
 
     /* Status footer */
-    draw_text(14, 214, "Press LOAD switch (PA15) to toggle power", COLOR_MUTED, COLOR_CARD, &ili9341_font_7x10);
+    draw_text(14, 208, "Press LOAD switch (PA15) to toggle power", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
 }
 
 void display_show_capabilities(const husb238a_caps_t *caps)
 {
     ili9341_fill_screen(lcd, COLOR_BG);
-    draw_header("USB-C EPR PSU 48V",
-                caps->epr_mode_capable ? "EPR 48V CAPABLE" : "SPR 20V STANDARD",
-                caps->epr_mode_capable ? COLOR_PURPLE : COLOR_BLUE_ACCENT);
 
-    /* Card 1: Fixed PDOs */
-    draw_card(6, 30, 308, 92, COLOR_CARD, COLOR_CARD_BORDER);
-    draw_text(14, 36, "SOURCE FIXED PDO CAPABILITIES", COLOR_CYAN, COLOR_CARD, &ili9341_font_7x10);
+    /* Card 1: Fixed PDOs (Fills y: 6 to 112) */
+    draw_card(6, 6, 308, 106, COLOR_CARD, COLOR_CARD_BORDER);
+    draw_text(14, 12, "SOURCE FIXED PDO CAPABILITIES", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
 
     char buf[48];
     uint8_t row = 0;
     for (uint8_t i = 0; i < HUSB_FIXED_COUNT; i++) {
         if (caps->fixed_pdos[i].detected) {
             uint16_t x = (row % 2 == 0) ? 14 : 165;
-            uint16_t y = 50 + ((row / 2) * 16);
+            uint16_t y = 30 + ((row / 2) * 18);
 
             snprintf(buf, sizeof(buf), "%2uV @ %u.%uA %s",
                      caps->fixed_pdos[i].voltage_mv / 1000,
@@ -176,142 +175,242 @@ void display_show_capabilities(const husb238a_caps_t *caps)
                      caps->fixed_pdos[i].is_epr ? "(EPR)" : "");
 
             draw_text(x, y, buf, caps->fixed_pdos[i].is_epr ? COLOR_PURPLE : COLOR_WHITE,
-                      COLOR_CARD, &ili9341_font_7x10);
+                      COLOR_CARD, &FONT_UI_SMALL);
             row++;
         }
     }
     if (row == 0) {
-        draw_text(14, 52, "Default 5V Type-C Power Source", COLOR_AMBER, COLOR_CARD, &ili9341_font_7x10);
+        draw_text(14, 32, "Default 5V Type-C Power Source", COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
     }
 
-    /* Card 2: PPS & AVS Capabilities */
-    draw_card(6, 128, 308, 64, COLOR_CARD, COLOR_CARD_BORDER);
-    draw_text(14, 134, "PPS & AVS CAPABILITIES", COLOR_CYAN, COLOR_CARD, &ili9341_font_7x10);
+    /* Card 2: PPS & AVS Capabilities (Fills y: 118 to 184) */
+    draw_card(6, 118, 308, 66, COLOR_CARD, COLOR_CARD_BORDER);
+    draw_text(14, 124, "PPS & AVS CAPABILITIES", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
 
     uint8_t pps_row = 0;
     for (uint8_t p = 0; p < 3; p++) {
         if (caps->pps_pdos[p].detected) {
-            uint16_t y = 148 + (pps_row * 16);
-            snprintf(buf, sizeof(buf), "PPS%u: %u.%u - %2u.%uV (Max %u.%uA)",
+            uint16_t y = 140 + (pps_row * 18);
+            snprintf(buf, sizeof(buf), "PPS%u: %u.%u-%2u.%uV (Max %u.%uA)",
                      p + 1,
                      caps->pps_pdos[p].min_mv / 1000, (caps->pps_pdos[p].min_mv % 1000) / 100,
                      caps->pps_pdos[p].max_mv / 1000, (caps->pps_pdos[p].max_mv % 1000) / 100,
                      caps->pps_pdos[p].max_current_ma / 1000, (caps->pps_pdos[p].max_current_ma % 1000) / 100);
-            draw_text(14, y, buf, COLOR_AMBER, COLOR_CARD, &ili9341_font_7x10);
+            draw_text(14, y, buf, COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
             pps_row++;
         }
     }
     if (pps_row == 0) {
-        draw_text(14, 148, "No PPS / Programmable modes advertised", COLOR_MUTED, COLOR_CARD, &ili9341_font_7x10);
+        draw_text(14, 140, "No PPS / Programmable modes advertised", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
     }
 
-    /* Active Contract Banner */
-    ili9341_fill_rect(lcd, COLOR_HEADER_BG, 6, 196, 308, 36);
-    ili9341_draw_rect(lcd, COLOR_CYAN, 6, 196, 308, 36);
-    snprintf(buf, sizeof(buf), "Active Contract: %s (%u.%uA)",
+    /* Active Contract Banner (Clean, no overflow) */
+    ili9341_fill_rect(lcd, COLOR_HEADER_BG, 6, 190, 308, 44);
+    ili9341_draw_rect(lcd, COLOR_CYAN, 6, 190, 308, 44);
+    draw_text(14, 194, "ACTIVE CONTRACT", COLOR_MUTED, COLOR_HEADER_BG, &FONT_UI_SMALL);
+
+    snprintf(buf, sizeof(buf), "%s @ %u.%uA",
              caps->contract_name,
              caps->contract_current_ma / 1000,
              (caps->contract_current_ma % 1000) / 100);
-    draw_text(14, 208, buf, COLOR_GREEN, COLOR_HEADER_BG, &ili9341_font_11x18);
+    draw_text(14, 210, buf, COLOR_GREEN, COLOR_HEADER_BG, &FONT_UI_MEDIUM);
 }
 
 void display_show_pdo_cycle_step(const char *name, uint16_t expected_mv,
                                  uint16_t measured_mv, bool pass, uint8_t index, uint8_t total)
 {
     (void)total;
-    uint16_t y = 50 + (index * 18);
+    uint16_t y = 30 + (index * 18);
     char buf[48];
 
     snprintf(buf, sizeof(buf), "%-10s Exp:%2uV  Meas:%2u.%02uV",
              name, expected_mv / 1000,
              measured_mv / 1000, (measured_mv % 1000) / 10);
-    draw_text(14, y, buf, pass ? COLOR_WHITE : COLOR_RED, COLOR_CARD, &ili9341_font_7x10);
-    draw_text(260, y, pass ? "[PASS]" : "[FAIL]", pass ? COLOR_GREEN : COLOR_RED, COLOR_CARD, &ili9341_font_7x10);
+    draw_text(14, y, buf, pass ? COLOR_WHITE : COLOR_RED, COLOR_CARD, &FONT_UI_SMALL);
+    draw_text(255, y, pass ? "[PASS]" : "[FAIL]", pass ? COLOR_GREEN : COLOR_RED, COLOR_CARD, &FONT_UI_SMALL);
 }
 
-/* ---- Live Dashboard (No Header Bar, Full 320x240 Utilization) ---- */
+/* ---- Live Dashboard: 3x3 PDO/PPS Matrix + Detailed Right Info Panel ---- */
 
 static void render_capability_tray(const husb238a_caps_t *caps, uint8_t focus_idx,
-                                   bool pps_tune_active, uint16_t pps_target_mv)
+                                   bool in_pps_submenu, uint8_t pps_field_idx,
+                                   bool pps_field_editing, uint16_t pps_target_mv,
+                                   uint16_t pps_target_ma, uint16_t pps_step_mv)
 {
-    static const char *pill_labels[8] = { "5V", "9V", "12V", "15V", "20V", "28V", "36V", "48V" };
-    uint16_t pill_x = 10;
-    uint16_t pill_y = 174;
-    uint16_t pill_w = 29;
-    uint16_t pill_h = 22;
+    static const char *pill_labels[9] = {
+        "5V", "9V", "12V",
+        "15V", "20V", "28V",
+        "36V", "48V", "PPS"
+    };
 
-    /* Draw Header mode prompt */
-    if (pps_tune_active) {
-        draw_text(216, 158, "[ PPS TUNE ]", COLOR_AMBER, COLOR_CARD, &ili9341_font_7x10);
+    /* 1. Draw Mode Badge in top right of bottom card (x: 176, y: 153) */
+    ili9341_fill_rect(lcd, COLOR_CARD, 176, 151, 134, 14);
+    if (in_pps_submenu) {
+        if (pps_field_editing) {
+            draw_text(180, 153, "[ PPS EDIT ]", COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
+        } else {
+            draw_text(180, 153, "[ PPS MENU ]", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
+        }
     } else {
-        draw_text(224, 158, "[ BROWSE ]  ", COLOR_MUTED, COLOR_CARD, &ili9341_font_7x10);
+        draw_text(180, 153, " [ BROWSE ] ", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
     }
 
-    /* Draw 8 Fixed PDO Pills */
-    for (uint8_t i = 0; i < 8; i++) {
-        bool detected = caps ? caps->fixed_pdos[i].detected : false;
-        bool active = caps && ((caps->contract_code == (i + 1)) || (i >= 5 && caps->contract_code == (0x0A + (i - 5))));
-        bool focused = (i == focus_idx) && !pps_tune_active;
+    /* 2. Draw 3x3 Matrix on the left (x: 8..124, y: 168..234) */
+    for (uint8_t i = 0; i < 9; i++) {
+        uint8_t row = i / 3;
+        uint8_t col = i % 3;
 
-        ili9341_color_t pill_bg = active ? COLOR_CYAN : (detected ? 0x1945 : COLOR_BG);
-        ili9341_color_t pill_fg = active ? COLOR_BG : (detected ? COLOR_WHITE : 0x4208);
-        ili9341_color_t pill_border = focused ? COLOR_CURSOR : (active ? COLOR_CYAN : (detected ? COLOR_CARD_BORDER : 0x2104));
+        uint16_t pill_x = 8 + (col * 40);
+        uint16_t pill_y = 168 + (row * 23);
+        uint16_t pill_w = 36;
+        uint16_t pill_h = 20;
+
+        bool is_pps = (i == 8);
+        bool detected = false;
+        bool active = false;
+        bool focused = in_pps_submenu ? is_pps : (i == focus_idx);
+
+        if (!is_pps) {
+            detected = caps ? caps->fixed_pdos[i].detected : false;
+            active   = is_fixed_pdo_active(caps, i);
+        } else {
+            detected = caps ? (caps->pps_count > 0) : false;
+            active   = caps && (caps->contract_code >= 0x06 && caps->contract_code <= 0x08);
+        }
+
+        ili9341_color_t pill_bg = active ? (is_pps ? COLOR_AMBER : COLOR_CYAN) : (detected ? (is_pps ? 0x2984 : 0x1945) : COLOR_BG);
+        ili9341_color_t pill_fg = active ? COLOR_BG : (detected ? (is_pps ? COLOR_AMBER : COLOR_WHITE) : 0x4208);
+        ili9341_color_t pill_border = focused ? COLOR_CURSOR : (active ? (is_pps ? COLOR_AMBER : COLOR_CYAN) : (detected ? COLOR_CARD_BORDER : 0x2104));
 
         ili9341_fill_rect(lcd, pill_bg, pill_x, pill_y, pill_w, pill_h);
         ili9341_draw_rect(lcd, pill_border, pill_x, pill_y, pill_w, pill_h);
         if (focused) {
-            /* 2-pixel thick cursor outline */
-            ili9341_draw_rect(lcd, COLOR_CURSOR, pill_x - 1, pill_y - 1, pill_w + 2, pill_h + 2);
+            /* 2-pixel inner cursor highlight cleanly within pill */
+            ili9341_draw_rect(lcd, COLOR_CURSOR, pill_x + 1, pill_y + 1, pill_w - 2, pill_h - 2);
         }
 
-        uint16_t tx = pill_x + ((i >= 4) ? 4 : 8);
-        draw_text(tx, pill_y + 6, pill_labels[i], pill_fg, pill_bg, &ili9341_font_7x10);
-        pill_x += 34;
+        /* Dynamically and accurately center the label */
+        uint16_t str_len = (uint16_t)strlen(pill_labels[i]);
+        uint16_t str_w   = str_len * FONT_UI_SMALL.width;
+        uint16_t tx      = pill_x + (pill_w > str_w ? (pill_w - str_w) / 2 : 0);
+        uint16_t ty      = pill_y + 5;
+
+        draw_text(tx, ty, pill_labels[i], pill_fg, pill_bg, &FONT_UI_SMALL);
     }
 
-    /* Draw PPS Pill */
-    bool pps_active = caps && (caps->contract_code >= 0x06 && caps->contract_code <= 0x08);
-    bool pps_detected = caps && (caps->pps_count > 0);
-    bool pps_focused = ((focus_idx == 8) || pps_tune_active);
+    /* 3. Partial Update: Clear Right Side Description Box (x: 134, y: 166, w: 178, h: 68) */
+    uint16_t desc_x = 136;
+    ili9341_fill_rect(lcd, COLOR_CARD, 134, 166, 178, 68);
 
-    ili9341_color_t pps_bg = pps_active ? COLOR_AMBER : (pps_detected ? 0x2984 : COLOR_BG);
-    ili9341_color_t pps_fg = pps_active ? COLOR_BG : (pps_detected ? COLOR_AMBER : 0x4208);
-    ili9341_color_t pps_border = pps_focused ? COLOR_CURSOR : (pps_active ? COLOR_AMBER : COLOR_CARD_BORDER);
+    char buf[48];
 
-    ili9341_fill_rect(lcd, pps_bg, 282, pill_y, 30, pill_h);
-    ili9341_draw_rect(lcd, pps_border, 282, pill_y, 30, pill_h);
-    if (pps_focused) {
-        ili9341_draw_rect(lcd, COLOR_CURSOR, 281, pill_y - 1, 32, pill_h + 2);
-    }
-    draw_text(287, pill_y + 6, "PPS", pps_fg, pps_bg, &ili9341_font_7x10);
+    if (in_pps_submenu) {
+        /* ---- Inside PPS Fine-Tune Submenu ---- */
 
-    /* Detail Prompt below pills */
-    char buf[64];
-    if (pps_tune_active) {
-        snprintf(buf, sizeof(buf), "< PPS TUNE: %2u.%02u V > (Knob:Tune, Click:Exit) ",
-                 pps_target_mv / 1000, (pps_target_mv % 1000) / 10);
-        draw_text(10, 206, buf, COLOR_AMBER, COLOR_CARD, &ili9341_font_7x10);
-    } else if (focus_idx < 8) {
-        if (caps && caps->fixed_pdos[focus_idx].detected) {
-            snprintf(buf, sizeof(buf), "Focus: [%s @ %u.%uA %s] -> Press Knob to Set      ",
-                     pill_labels[focus_idx],
-                     caps->fixed_pdos[focus_idx].current_ma / 1000,
-                     (caps->fixed_pdos[focus_idx].current_ma % 1000) / 100,
-                     caps->fixed_pdos[focus_idx].is_epr ? "EPR" : "");
-            draw_text(10, 206, buf, COLOR_WHITE, COLOR_CARD, &ili9341_font_7x10);
+        /* Row 1: Voltage */
+        if (pps_field_idx == 0) {
+            if (pps_field_editing) {
+                snprintf(buf, sizeof(buf), "> Volt: [%2u.%02uV] *", pps_target_mv / 1000, (pps_target_mv % 1000) / 10);
+                draw_text(desc_x, 168, buf, COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
+            } else {
+                snprintf(buf, sizeof(buf), "> Volt:  %2u.%02u V", pps_target_mv / 1000, (pps_target_mv % 1000) / 10);
+                draw_text(desc_x, 168, buf, COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
+            }
         } else {
-            snprintf(buf, sizeof(buf), "Focus: [%s Not Offered by Source]               ", pill_labels[focus_idx]);
-            draw_text(10, 206, buf, COLOR_MUTED, COLOR_CARD, &ili9341_font_7x10);
+            snprintf(buf, sizeof(buf), "  Volt:  %2u.%02u V", pps_target_mv / 1000, (pps_target_mv % 1000) / 10);
+            draw_text(desc_x, 168, buf, COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+        }
+
+        /* Row 2: Current */
+        if (pps_field_idx == 1) {
+            if (pps_field_editing) {
+                snprintf(buf, sizeof(buf), "> Curr: [%u.%02uA] *", pps_target_ma / 1000, (pps_target_ma % 1000) / 10);
+                draw_text(desc_x, 184, buf, COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
+            } else {
+                snprintf(buf, sizeof(buf), "> Curr:   %u.%02u A", pps_target_ma / 1000, (pps_target_ma % 1000) / 10);
+                draw_text(desc_x, 184, buf, COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
+            }
+        } else {
+            snprintf(buf, sizeof(buf), "  Curr:   %u.%02u A", pps_target_ma / 1000, (pps_target_ma % 1000) / 10);
+            draw_text(desc_x, 184, buf, COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+        }
+
+        /* Row 3: mV Step */
+        if (pps_field_idx == 2) {
+            if (pps_field_editing) {
+                snprintf(buf, sizeof(buf), "> Step: [%4umV] *", pps_step_mv);
+                draw_text(desc_x, 200, buf, COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
+            } else {
+                snprintf(buf, sizeof(buf), "> Step:   %4u mV", pps_step_mv);
+                draw_text(desc_x, 200, buf, COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
+            }
+        } else {
+            snprintf(buf, sizeof(buf), "  Step:   %4u mV", pps_step_mv);
+            draw_text(desc_x, 200, buf, COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+        }
+
+        /* Row 4: Action Hint */
+        if (pps_field_editing) {
+            draw_text(desc_x, 218, "<Knob:Tune | Click:OK>", COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
+        } else {
+            draw_text(desc_x, 218, "<Click:Edit|Dbl:Exit>", COLOR_WHITE, COLOR_CARD, &FONT_UI_SMALL);
+        }
+    } else if (focus_idx == 8) {
+        /* ---- PPS Option Focused in Browse Mode ---- */
+        if (caps && caps->pps_count > 0) {
+            draw_text(desc_x, 168, "[ PPS PROGRAMMABLE ]", COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
+
+            snprintf(buf, sizeof(buf), "Range: %u.%u-%2u.%uV",
+                     caps->pps_pdos[0].min_mv / 1000, (caps->pps_pdos[0].min_mv % 1000) / 100,
+                     caps->pps_pdos[0].max_mv / 1000, (caps->pps_pdos[0].max_mv % 1000) / 100);
+            draw_text(desc_x, 184, buf, COLOR_WHITE, COLOR_CARD, &FONT_UI_SMALL);
+
+            snprintf(buf, sizeof(buf), "Max Curr:  %u.%02u A",
+                     caps->pps_pdos[0].max_current_ma / 1000,
+                     (caps->pps_pdos[0].max_current_ma % 1000) / 10);
+            draw_text(desc_x, 200, buf, COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
+
+            draw_text(desc_x, 218, "> Double-Click: Tune", COLOR_GREEN, COLOR_CARD, &FONT_UI_SMALL);
+        } else {
+            draw_text(desc_x, 168, "[ PPS NOT DETECTED ]", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+            draw_text(desc_x, 184, "Source does not", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+            draw_text(desc_x, 200, "advertise PPS mode", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+            draw_text(desc_x, 218, "-- Not Available --", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
         }
     } else {
-        if (pps_detected) {
-            snprintf(buf, sizeof(buf), "Focus: [PPS %u.%u-%u.%uV Max %u.%uA] -> Press to Tune ",
-                     caps->pps_pdos[0].min_mv / 1000, (caps->pps_pdos[0].min_mv % 1000) / 100,
-                     caps->pps_pdos[0].max_mv / 1000, (caps->pps_pdos[0].max_mv % 1000) / 100,
-                     caps->pps_pdos[0].max_current_ma / 1000, (caps->pps_pdos[0].max_current_ma % 1000) / 100);
-            draw_text(10, 206, buf, COLOR_AMBER, COLOR_CARD, &ili9341_font_7x10);
+        /* ---- Fixed PDO Option Selected (0..7) ---- */
+        if (caps && caps->fixed_pdos[focus_idx].detected) {
+            /* Row 1: Title */
+            snprintf(buf, sizeof(buf), "[ %s FIXED (%s) ]",
+                     pill_labels[focus_idx],
+                     caps->fixed_pdos[focus_idx].is_epr ? "EPR" : "SPR");
+            draw_text(desc_x, 168, buf, caps->fixed_pdos[focus_idx].is_epr ? COLOR_PURPLE : COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
+
+            /* Row 2: Max Current */
+            snprintf(buf, sizeof(buf), "Max Curr:  %u.%02u A",
+                     caps->fixed_pdos[focus_idx].current_ma / 1000,
+                     (caps->fixed_pdos[focus_idx].current_ma % 1000) / 10);
+            draw_text(desc_x, 184, buf, COLOR_WHITE, COLOR_CARD, &FONT_UI_SMALL);
+
+            /* Row 3: Max Power */
+            uint32_t pwr_w10 = ((uint32_t)caps->fixed_pdos[focus_idx].voltage_mv * caps->fixed_pdos[focus_idx].current_ma) / 100000UL;
+            snprintf(buf, sizeof(buf), "Max Power: %u.%u W", (unsigned)(pwr_w10 / 10), (unsigned)(pwr_w10 % 10));
+            draw_text(desc_x, 200, buf, COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
+
+            /* Row 4: Action Hint */
+            if (is_fixed_pdo_active(caps, focus_idx)) {
+                draw_text(desc_x, 218, "* ACTIVE CONTRACT *", COLOR_GREEN, COLOR_CARD, &FONT_UI_SMALL);
+            } else {
+                draw_text(desc_x, 218, "> Press knob to set", COLOR_WHITE, COLOR_CARD, &FONT_UI_SMALL);
+            }
         } else {
-            draw_text(10, 206, "Focus: [PPS Not Supported by Source]           ", COLOR_MUTED, COLOR_CARD, &ili9341_font_7x10);
+            /* Not advertised by connected source */
+            snprintf(buf, sizeof(buf), "[ %s NOT DETECTED ]", pill_labels[focus_idx]);
+            draw_text(desc_x, 168, buf, COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+
+            draw_text(desc_x, 184, "Source does not", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+            draw_text(desc_x, 200, "advertise this PDO", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
+            draw_text(desc_x, 218, "-- Not Available --", COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
         }
     }
 }
@@ -320,35 +419,40 @@ void display_init_dashboard(const husb238a_caps_t *caps, uint8_t focus_idx)
 {
     ili9341_fill_screen(lcd, COLOR_BG);
 
-    /* Left Card: Primary Output (y: 4 to 146) */
-    draw_card(4, 4, 190, 142, COLOR_CARD, COLOR_CARD_BORDER);
-    draw_text(12, 10, "VBUS OUTPUT", COLOR_CYAN, COLOR_CARD, &ili9341_font_7x10);
+    /* Left Card: Primary Output (y: 4 to 144) */
+    draw_card(4, 4, 190, 140, COLOR_CARD, COLOR_CARD_BORDER);
+    draw_text(12, 10, "VBUS OUTPUT", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
 
-    /* Right Card: Monitor & Status (y: 4 to 146) */
-    draw_card(198, 4, 118, 142, COLOR_CARD, COLOR_CARD_BORDER);
-    draw_text(206, 10, "SYSTEM", COLOR_CYAN, COLOR_CARD, &ili9341_font_7x10);
+    /* Right Card: Monitor & Status (y: 4 to 144) */
+    draw_card(198, 4, 118, 140, COLOR_CARD, COLOR_CARD_BORDER);
+    draw_text(206, 10, "SYSTEM", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
 
-    /* Bottom Card: PDO Capabilities Tray (y: 150 to 234) */
-    draw_card(4, 150, 312, 84, COLOR_CARD, COLOR_CARD_BORDER);
-    draw_text(10, 158, "SOURCE CAPABILITIES", COLOR_CYAN, COLOR_CARD, &ili9341_font_7x10);
+    /* Bottom Card: PDO Capabilities (y: 148 to 236) — Drawn ONCE statically */
+    draw_card(4, 148, 312, 88, COLOR_CARD, COLOR_CARD_BORDER);
+    draw_text(10, 153, "PDO MATRIX", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
+    ili9341_fill_rect(lcd, COLOR_CARD_BORDER, 130, 152, 1, 80);
+    draw_text(138, 153, "MODE:", COLOR_CYAN, COLOR_CARD, &FONT_UI_SMALL);
 
     /* Clear all cached string buffers */
     memset(cached_vbus, 0, sizeof(cached_vbus));
     memset(cached_curr, 0, sizeof(cached_curr));
     memset(cached_pwr, 0, sizeof(cached_pwr));
     memset(cached_temp, 0, sizeof(cached_temp));
-    memset(cached_adc, 0, sizeof(cached_adc));
+    memset(cached_vin, 0, sizeof(cached_vin));
     memset(cached_mode, 0, sizeof(cached_mode));
-    memset(cached_detail, 0, sizeof(cached_detail));
 
     cached_load_on       = false;
     cached_focus_idx     = 0xFF;
     cached_contract_code = 0xFF;
-    cached_pps_tune      = false;
-    cached_pps_mv       = 0;
+    cached_pps_sub       = false;
+    cached_pps_field     = 0xFF;
+    cached_pps_edit      = false;
+    cached_pps_mv        = 0;
+    cached_pps_ma        = 0;
+    cached_pps_step      = 0;
 
     /* Render initial capability tray */
-    render_capability_tray(caps, focus_idx, false, 5000);
+    render_capability_tray(caps, focus_idx, false, 0, false, 5000, 3000, 100);
 }
 
 void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
@@ -357,8 +461,12 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
                               const husb238a_caps_t *caps,
                               bool load_on,
                               uint8_t focus_idx,
-                              bool pps_tune_active,
-                              uint16_t pps_target_mv)
+                              bool in_pps_submenu,
+                              uint8_t pps_field_idx,
+                              bool pps_field_editing,
+                              uint16_t pps_target_mv,
+                              uint16_t pps_target_ma,
+                              uint16_t pps_step_mv)
 {
     char buf[64];
 
@@ -366,8 +474,8 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
     snprintf(buf, sizeof(buf), "%2u.%03u", (unsigned)(vbus_mv / 1000), (unsigned)(vbus_mv % 1000));
     if (strcmp(buf, cached_vbus) != 0) {
         strcpy(cached_vbus, buf);
-        draw_text(12, 28, buf, COLOR_WHITE, COLOR_CARD, &ili9341_font_16x26);
-        draw_text(164, 34, "V", COLOR_CYAN, COLOR_CARD, &ili9341_font_11x18);
+        draw_text(12, 28, buf, COLOR_WHITE, COLOR_CARD, &FONT_UI_LARGE);
+        draw_text(164, 34, "V", COLOR_CYAN, COLOR_CARD, &FONT_UI_MEDIUM);
     }
 
     /* ---- 2. Current Readout ---- */
@@ -375,7 +483,7 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
     snprintf(buf, sizeof(buf), "I:  %u.%03u A  ", (unsigned)(current_ma / 1000), (unsigned)(current_ma % 1000));
     if (strcmp(buf, cached_curr) != 0) {
         strcpy(cached_curr, buf);
-        draw_text(12, 70, buf, COLOR_CYAN, COLOR_CARD, &ili9341_font_11x18);
+        draw_text(12, 70, buf, COLOR_CYAN, COLOR_CARD, &FONT_UI_MEDIUM);
     }
 
     /* ---- 3. Power Readout ---- */
@@ -386,15 +494,15 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
     }
     if (strcmp(buf, cached_pwr) != 0) {
         strcpy(cached_pwr, buf);
-        draw_text(12, 104, buf, COLOR_AMBER, COLOR_CARD, &ili9341_font_11x18);
+        draw_text(12, 104, buf, COLOR_AMBER, COLOR_CARD, &FONT_UI_MEDIUM);
     }
 
-    /* ---- 4. Right Panel: Contract Mode, Thermals & ADC ---- */
+    /* ---- 4. Right Panel: Contract Mode, Thermals & VIN Sense ---- */
     if (caps) {
         snprintf(buf, sizeof(buf), "%-14s", caps->contract_name);
         if (strcmp(buf, cached_mode) != 0) {
             strcpy(cached_mode, buf);
-            draw_text(206, 26, buf, COLOR_AMBER, COLOR_CARD, &ili9341_font_7x10);
+            draw_text(206, 26, buf, COLOR_AMBER, COLOR_CARD, &FONT_UI_SMALL);
         }
     }
 
@@ -402,25 +510,33 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
     if (strcmp(buf, cached_temp) != 0) {
         strcpy(cached_temp, buf);
         ili9341_color_t tc = (temp_c10 > 550) ? COLOR_RED : (temp_c10 > 420) ? COLOR_AMBER : COLOR_GREEN;
-        draw_text(206, 44, buf, tc, COLOR_CARD, &ili9341_font_7x10);
+        draw_text(206, 44, buf, tc, COLOR_CARD, &FONT_UI_SMALL);
     }
 
-    snprintf(buf, sizeof(buf), "ADC:%2u.%01uV ", (unsigned)(adc_vbus_mv / 1000), (unsigned)((adc_vbus_mv % 1000) / 100));
-    if (strcmp(buf, cached_adc) != 0) {
-        strcpy(cached_adc, buf);
-        draw_text(206, 62, buf, COLOR_MUTED, COLOR_CARD, &ili9341_font_7x10);
+    /* 2 decimal places for VIN voltage reading */
+    snprintf(buf, sizeof(buf), "VIN:%2u.%02uV", (unsigned)(adc_vbus_mv / 1000), (unsigned)((adc_vbus_mv % 1000) / 10));
+    if (strcmp(buf, cached_vin) != 0) {
+        strcpy(cached_vin, buf);
+        draw_text(206, 62, buf, COLOR_MUTED, COLOR_CARD, &FONT_UI_SMALL);
     }
 
-    /* ---- 5. Load Switch Badge ---- */
+    /* ---- 5. Load Switch Badge (Bold, centered, high contrast "ON" / "OFF") ---- */
     if (load_on != cached_load_on || cached_contract_code == 0xFF) {
         cached_load_on = load_on;
         if (load_on) {
-            ili9341_fill_rect(lcd, COLOR_GREEN, 204, 88, 106, 48);
-            draw_text(212, 102, "LOAD ON", COLOR_WHITE, COLOR_GREEN, &ili9341_font_11x18);
+            ili9341_fill_rect(lcd, COLOR_GREEN, 204, 86, 106, 48);
+            ili9341_draw_rect(lcd, COLOR_GREEN, 204, 86, 106, 48);
+            /* Center "ON" (2 chars in Large font = 32px) */
+            uint16_t on_x = 204 + (106 - (2 * FONT_UI_LARGE.width)) / 2;
+            uint16_t on_y = 86 + (48 - FONT_UI_LARGE.height) / 2;
+            draw_text(on_x, on_y, "ON", COLOR_BG, COLOR_GREEN, &FONT_UI_LARGE);
         } else {
-            ili9341_fill_rect(lcd, COLOR_DARK_GRAY, 204, 88, 106, 48);
-            ili9341_draw_rect(lcd, COLOR_CARD_BORDER, 204, 88, 106, 48);
-            draw_text(210, 102, "LOAD OFF", COLOR_MUTED, COLOR_DARK_GRAY, &ili9341_font_11x18);
+            ili9341_fill_rect(lcd, COLOR_DARK_GRAY, 204, 86, 106, 48);
+            ili9341_draw_rect(lcd, COLOR_CARD_BORDER, 204, 86, 106, 48);
+            /* Center "OFF" (3 chars in Large font = 48px) */
+            uint16_t off_x = 204 + (106 - (3 * FONT_UI_LARGE.width)) / 2;
+            uint16_t off_y = 86 + (48 - FONT_UI_LARGE.height) / 2;
+            draw_text(off_x, off_y, "OFF", COLOR_WHITE, COLOR_DARK_GRAY, &FONT_UI_LARGE);
         }
     }
 
@@ -428,14 +544,24 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
     uint8_t current_contract = caps ? caps->contract_code : 0;
     if (focus_idx != cached_focus_idx ||
         current_contract != cached_contract_code ||
-        pps_tune_active != cached_pps_tune ||
-        (pps_tune_active && pps_target_mv != cached_pps_mv))
+        in_pps_submenu != cached_pps_sub ||
+        pps_field_idx != cached_pps_field ||
+        pps_field_editing != cached_pps_edit ||
+        (in_pps_submenu && pps_target_mv != cached_pps_mv) ||
+        (in_pps_submenu && pps_target_ma != cached_pps_ma) ||
+        (in_pps_submenu && pps_step_mv != cached_pps_step))
     {
         cached_focus_idx     = focus_idx;
         cached_contract_code = current_contract;
-        cached_pps_tune      = pps_tune_active;
+        cached_pps_sub       = in_pps_submenu;
+        cached_pps_field     = pps_field_idx;
+        cached_pps_edit      = pps_field_editing;
         cached_pps_mv        = pps_target_mv;
+        cached_pps_ma        = pps_target_ma;
+        cached_pps_step      = pps_step_mv;
 
-        render_capability_tray(caps, focus_idx, pps_tune_active, pps_target_mv);
+        render_capability_tray(caps, focus_idx, in_pps_submenu,
+                               pps_field_idx, pps_field_editing,
+                               pps_target_mv, pps_target_ma, pps_step_mv);
     }
 }
