@@ -39,11 +39,34 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
                               bool pps_field_editing,
                               uint16_t pps_target_mv,
                               uint16_t pps_target_ma,
-                              uint16_t pps_step_mv);
+                              uint16_t pps_step_mv,
+                              uint32_t ah_mah,
+                              uint32_t wh_mwh,
+                              uint32_t time_sec,
+                              uint8_t custom_prof_idx);
 
-/* Settings Menu */
+/* Main Settings Categories Menu */
 void display_init_settings(void);
-void display_show_settings(uint8_t cursor_idx, bool editing);
+void display_update_settings(uint8_t cursor, uint8_t prev_cursor);
+
+/* Submenu: Power */
+void display_init_power_settings(void);
+void display_update_power_settings(uint8_t cursor, bool editing, uint8_t prev_cursor);
+
+/* Submenu: Display, Lighting & Sounds */
+void display_init_disp_settings(void);
+void display_update_disp_settings(uint8_t cursor, bool editing, uint8_t prev_cursor);
+
+/* Submenu: Power Profiles (Intact) */
+void display_init_profile_settings(void);
+void display_update_profile_settings(uint8_t cursor, uint8_t edit_field, uint8_t prev_cursor);
+
+/* Submenu: Additional Info */
+void display_init_info_settings(void);
+void display_update_info_settings(uint8_t cursor, uint8_t prev_cursor);
+
+/* Adapter & Cable Diagnostics Screen */
+void display_show_adapter_info(const husb238a_adapter_info_t *info);
 
 #ifdef __cplusplus
 }

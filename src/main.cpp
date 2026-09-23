@@ -51,10 +51,16 @@ extern "C" {
 
 /* UI Navigation Modes */
 typedef enum {
-  UI_MODE_BROWSE,        /* Turning knob navigates 3x3 table; Click selects PDO */
-  UI_MODE_PPS_SELECT,    /* Selecting preferred PPS profile from available options */
-  UI_MODE_PPS_SUBMENU,   /* In PPS Submenu: adjust Voltage, Current, mV Step */
-  UI_MODE_SETTINGS       /* In Settings Menu: configure protections & calibrations */
+  UI_MODE_BROWSE = 0,        /* Turning knob navigates 3x3 table + 10th pill; Click selects PDO */
+  UI_MODE_PPS_SELECT = 1,    /* Selecting preferred PPS profile from available options */
+  UI_MODE_PPS_SUBMENU = 2,   /* In PPS Submenu: adjust Voltage, Current, mV Step */
+  UI_MODE_CUSTOM_SELECT = 3, /* Selecting one of 10 stored custom profiles */
+  UI_MODE_SETTINGS,          /* Main categories menu: Power, Disp/Sound, Profiles, Info, Exit */
+  UI_MODE_SETTINGS_POWER,    /* Power submenu: OTP, OCP, OCP Warn, VBUS Trim, Back */
+  UI_MODE_SETTINGS_DISP,     /* Display & sound submenu: Backlight, WS2812B, Beeper, Back */
+  UI_MODE_SETTINGS_PROF,     /* Power Profiles submenu: P01..P10 + Back */
+  UI_MODE_SETTINGS_INFO,     /* Additional info: FW Ver, Chip, Adapter Info, Back */
+  UI_MODE_SETTINGS_ADAPTER   /* Full diagnostics screen */
 } ui_mode_t;
 
 /* PPS Submenu fields */
@@ -68,15 +74,30 @@ typedef enum {
 static husb238a_caps_t husb_caps;
 static bool load_switch_on = false;
 static ui_mode_t current_mode = UI_MODE_BROWSE;
-static uint8_t focus_idx = 0; /* 0..7: 5V..48V Fixed PDOs, 8: PPS */
+static uint8_t focus_idx = 0; /* 0..7: 5V..48V Fixed PDOs, 8: PPS, 9: Custom Profile */
 
 /* Settings Menu State */
-static uint8_t settings_cursor = 0;
+static uint8_t settings_main_cursor = 0;
+static uint8_t settings_pwr_cursor = 0;
+static uint8_t settings_disp_cursor = 0;
+static uint8_t settings_info_cursor = 0;
+static uint8_t settings_prof_cursor = 0; /* 0..10 (10 = [ BACK ]) */
+static uint8_t settings_prof_field = 0;  /* 0: select row, 1: volt, 2: curr */
 static bool settings_editing = false;
 
 /* PPS Configuration State */
 static uint8_t selected_pps_idx = 0;   /* 0: PPS1, 1: PPS2, 2: PPS3 */
 static uint8_t pps_profile_cursor = 0; /* Cursor in UI_MODE_PPS_SELECT */
+
+/* Custom Profile Selection State */
+static uint8_t custom_prof_cursor = 0; /* 0..9 index */
+
+/* Energy and Capacity Accumulation */
+static uint64_t accum_ma_ms = 0;
+static uint64_t accum_mw_ms = 0;
+static uint32_t energy_sec = 0;
+static uint32_t last_energy_tick = 0;
+static uint32_t last_sec_tick = 0;
 
 /* PPS Submenu Configuration State */
 static pps_field_t pps_active_field = PPS_FIELD_VOLT;
@@ -87,6 +108,66 @@ static uint16_t pps_target_ma = 3000;
 static uint16_t pps_step_mv = 100;
 static const uint16_t pps_step_options[5] = { 20, 50, 100, 500, 1000 };
 static uint8_t pps_step_opt_idx = 2; /* 100 mV */
+
+/* Helper: Switch source to PPS mode with target profile parameters */
+static bool activate_custom_profile(uint8_t prof_idx) {
+  if (prof_idx >= CUSTOM_PROFILE_COUNT) return false;
+  if (husb_caps.pps_count == 0) return false;
+
+  uint16_t target_v = g_settings.profiles[prof_idx].voltage_mv;
+  uint16_t target_i = g_settings.profiles[prof_idx].current_ma;
+
+  /* Find best matching PPS profile that covers target_v */
+  uint8_t chosen_pps = 0;
+  bool found_range = false;
+
+  for (uint8_t p = 0; p < husb_caps.pps_count && p < 3; p++) {
+    if (husb_caps.pps_pdos[p].detected) {
+      if (target_v >= husb_caps.pps_pdos[p].min_mv &&
+          target_v <= husb_caps.pps_pdos[p].max_mv) {
+        chosen_pps = p;
+        found_range = true;
+        break;
+      }
+    }
+  }
+
+  if (!found_range) {
+    /* Pick profile with largest max voltage */
+    uint16_t max_span = 0;
+    for (uint8_t p = 0; p < husb_caps.pps_count && p < 3; p++) {
+      if (husb_caps.pps_pdos[p].detected && husb_caps.pps_pdos[p].max_mv > max_span) {
+        max_span = husb_caps.pps_pdos[p].max_mv;
+        chosen_pps = p;
+      }
+    }
+  }
+
+  /* Clamp voltage to selected profile boundaries */
+  uint16_t min_v = husb_caps.pps_pdos[chosen_pps].min_mv;
+  uint16_t max_v = husb_caps.pps_pdos[chosen_pps].max_mv;
+  if (min_v < 3300) min_v = 3300;
+  if (max_v > 21000) max_v = 21000;
+
+  if (target_v < min_v) target_v = min_v;
+  if (target_v > max_v) target_v = max_v;
+
+  /* Clamp current to selected profile boundaries */
+  uint16_t max_i = husb_caps.pps_pdos[chosen_pps].max_current_ma;
+  if (max_i == 0) max_i = 3000;
+  if (target_i < 500) target_i = 500;
+  if (target_i > max_i) target_i = max_i;
+
+  selected_pps_idx = chosen_pps;
+  pps_profile_cursor = chosen_pps;
+  pps_target_mv = target_v;
+  pps_target_ma = target_i;
+
+  /* Request PPS mode with custom profile parameters */
+  bool ok = husb238a_request_pps(selected_pps_idx + 1, pps_target_mv, pps_target_ma);
+  husb238a_read_caps(&husb_caps);
+  return ok;
+}
 
 /* ---- Boot Sequence ---- */
 
@@ -263,8 +344,8 @@ int main(void) {
 
     /* Load Switch Dedicated Button (PA15) */
     if (input_load_button_pressed()) {
-      /* If in settings, loading switch cannot be enabled */
-      if (current_mode != UI_MODE_SETTINGS) {
+      /* If in settings or profile settings, loading switch cannot be enabled */
+      if (current_mode < UI_MODE_SETTINGS) {
         load_switch_on = !load_switch_on;
         HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN,
                           load_switch_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -275,20 +356,21 @@ int main(void) {
 
     /* Long-Press Encoder Button (1.5s): Enter or Exit Settings Menu */
     if (input_encoder_button_long_pressed()) {
-      if (current_mode != UI_MODE_SETTINGS) {
+      if (current_mode < UI_MODE_SETTINGS) {
         /* Safety: Automatically disable load switch upon entering Settings */
         load_switch_on = false;
         HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN, GPIO_PIN_RESET);
         HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN, GPIO_PIN_RESET);
 
         current_mode = UI_MODE_SETTINGS;
-        settings_cursor = 0;
+        settings_main_cursor = 0;
         settings_editing = false;
         display_init_settings();
-        display_show_settings(settings_cursor, settings_editing);
+        display_update_settings(0, 0);
         buzzer_pps_enter();
       } else {
-        /* Exit Settings back to Dashboard */
+        /* Exit Settings back to Dashboard — commit any changes to Flash */
+        settings_save();
         current_mode = UI_MODE_BROWSE;
         display_init_dashboard(&husb_caps, focus_idx);
         buzzer_pps_exit();
@@ -299,18 +381,69 @@ int main(void) {
     int8_t enc = input_get_encoder_delta();
     if (enc != 0) {
       if (current_mode == UI_MODE_SETTINGS) {
+        uint8_t prev = settings_main_cursor;
+        int16_t sc = (int16_t)settings_main_cursor + enc;
+        if (sc < 0) sc = SETTINGS_MAIN_COUNT - 1;
+        else if (sc >= SETTINGS_MAIN_COUNT) sc = 0;
+        settings_main_cursor = (uint8_t)sc;
+        display_update_settings(settings_main_cursor, prev);
+        buzzer_click();
+      } else if (current_mode == UI_MODE_SETTINGS_POWER) {
         if (!settings_editing) {
-          int16_t sc = (int16_t)settings_cursor + enc;
-          if (sc < 0) sc = SETTINGS_ITEM_COUNT - 1;
-          else if (sc >= SETTINGS_ITEM_COUNT) sc = 0;
-          settings_cursor = (uint8_t)sc;
+          uint8_t prev = settings_pwr_cursor;
+          int16_t sc = (int16_t)settings_pwr_cursor + enc;
+          if (sc < 0) sc = SETTING_PWR_COUNT - 1;
+          else if (sc >= SETTING_PWR_COUNT) sc = 0;
+          settings_pwr_cursor = (uint8_t)sc;
+          display_update_power_settings(settings_pwr_cursor, false, prev);
+          buzzer_click();
         } else {
-          settings_handle_knob(settings_cursor, settings_editing, enc);
+          settings_handle_power_knob(settings_pwr_cursor, enc);
+          display_update_power_settings(settings_pwr_cursor, true, settings_pwr_cursor);
         }
-        display_show_settings(settings_cursor, settings_editing);
+      } else if (current_mode == UI_MODE_SETTINGS_DISP) {
+        if (!settings_editing) {
+          uint8_t prev = settings_disp_cursor;
+          int16_t sc = (int16_t)settings_disp_cursor + enc;
+          if (sc < 0) sc = SETTING_DISP_COUNT - 1;
+          else if (sc >= SETTING_DISP_COUNT) sc = 0;
+          settings_disp_cursor = (uint8_t)sc;
+          display_update_disp_settings(settings_disp_cursor, false, prev);
+          buzzer_click();
+        } else {
+          settings_handle_disp_knob(settings_disp_cursor, enc);
+          display_update_disp_settings(settings_disp_cursor, true, settings_disp_cursor);
+        }
+      } else if (current_mode == UI_MODE_SETTINGS_PROF) {
+        if (settings_prof_field == 0) {
+          uint8_t prev = settings_prof_cursor;
+          int16_t sc = (int16_t)settings_prof_cursor + enc;
+          if (sc < 0) sc = CUSTOM_PROFILE_COUNT;
+          else if (sc > CUSTOM_PROFILE_COUNT) sc = 0;
+          settings_prof_cursor = (uint8_t)sc;
+          display_update_profile_settings(settings_prof_cursor, 0, prev);
+          buzzer_click();
+        } else {
+          settings_handle_profile_knob(settings_prof_cursor, settings_prof_field, enc);
+          display_update_profile_settings(settings_prof_cursor, settings_prof_field, settings_prof_cursor);
+        }
+      } else if (current_mode == UI_MODE_SETTINGS_INFO) {
+        uint8_t prev = settings_info_cursor;
+        int16_t sc = (int16_t)settings_info_cursor + enc;
+        if (sc < 0) sc = SETTING_INFO_COUNT - 1;
+        else if (sc >= SETTING_INFO_COUNT) sc = 0;
+        settings_info_cursor = (uint8_t)sc;
+        display_update_info_settings(settings_info_cursor, prev);
+        buzzer_click();
+      } else if (current_mode == UI_MODE_SETTINGS_ADAPTER) {
+        /* Exit Adapter Info screen on knob turn */
+        current_mode = UI_MODE_SETTINGS_INFO;
+        display_init_info_settings();
+        display_update_info_settings(settings_info_cursor, settings_info_cursor);
+        buzzer_click();
       } else if (current_mode == UI_MODE_BROWSE) {
-        /* In Browse Mode: Move focus cursor across 3x3 Table (8 Fixed PDOs + PPS) */
-        int16_t max_choice = (husb_caps.pps_count > 0) ? 8 : 7;
+        /* In Browse Mode: Move focus cursor across 3x3 Table (8 Fixed PDOs + PPS) + Custom Profile (9) */
+        int16_t max_choice = 9;
         int16_t new_idx = (int16_t)focus_idx + enc;
 
         if (new_idx < 0) {
@@ -319,6 +452,12 @@ int main(void) {
           new_idx = 0;
         }
         focus_idx = (uint8_t)new_idx;
+      } else if (current_mode == UI_MODE_CUSTOM_SELECT) {
+        int8_t p = (int8_t)custom_prof_cursor + enc;
+        if (p < 0) p = CUSTOM_PROFILE_COUNT - 1;
+        else if (p >= CUSTOM_PROFILE_COUNT) p = 0;
+        custom_prof_cursor = (uint8_t)p;
+        buzzer_click();
       } else if (current_mode == UI_MODE_PPS_SELECT) {
         /* Navigate between available PPS profiles */
         if (husb_caps.pps_count > 1) {
@@ -387,12 +526,29 @@ int main(void) {
 
       if (is_double_click) {
         /* ---- Double-Click Action ---- */
-        if (current_mode == UI_MODE_SETTINGS) {
-          /* Exit settings on double click */
+        if (current_mode == UI_MODE_SETTINGS_POWER ||
+            current_mode == UI_MODE_SETTINGS_DISP ||
+            current_mode == UI_MODE_SETTINGS_PROF ||
+            current_mode == UI_MODE_SETTINGS_INFO) {
+          /* Submenu -> Return to Main Settings menu */
+          current_mode = UI_MODE_SETTINGS;
+          settings_editing = false;
+          display_init_settings();
+          display_update_settings(settings_main_cursor, settings_main_cursor);
+          buzzer_pps_exit();
+        } else if (current_mode == UI_MODE_SETTINGS_ADAPTER) {
+          /* Return to Info Submenu */
+          current_mode = UI_MODE_SETTINGS_INFO;
+          display_init_info_settings();
+          display_update_info_settings(settings_info_cursor, settings_info_cursor);
+          buzzer_pps_exit();
+        } else if (current_mode == UI_MODE_SETTINGS) {
+          /* Exit Settings to Browse dashboard — commit any changes to Flash */
+          settings_save();
           current_mode = UI_MODE_BROWSE;
           display_init_dashboard(&husb_caps, focus_idx);
           buzzer_pps_exit();
-        } else if (current_mode == UI_MODE_PPS_SUBMENU || current_mode == UI_MODE_PPS_SELECT) {
+        } else if (current_mode == UI_MODE_PPS_SUBMENU || current_mode == UI_MODE_PPS_SELECT || current_mode == UI_MODE_CUSTOM_SELECT) {
           /* Exit fine tune submenu / select -> return to browse mode */
           current_mode = UI_MODE_BROWSE;
           pps_field_editing = false;
@@ -406,20 +562,110 @@ int main(void) {
               pps_profile_cursor = selected_pps_idx;
               buzzer_select();
             }
+          } else if (focus_idx == 9) {
+            current_mode = UI_MODE_CUSTOM_SELECT;
+            buzzer_select();
           }
         }
       } else {
         /* ---- Single-Click Action ---- */
         if (current_mode == UI_MODE_SETTINGS) {
-          if (settings_cursor == SETTING_SAVE_EXIT) {
+          if (settings_main_cursor == SETTING_MAIN_POWER) {
+            current_mode = UI_MODE_SETTINGS_POWER;
+            settings_pwr_cursor = 0;
+            settings_editing = false;
+            display_init_power_settings();
+            display_update_power_settings(0, false, 0);
+            buzzer_select();
+          } else if (settings_main_cursor == SETTING_MAIN_DISP) {
+            current_mode = UI_MODE_SETTINGS_DISP;
+            settings_disp_cursor = 0;
+            settings_editing = false;
+            display_init_disp_settings();
+            display_update_disp_settings(0, false, 0);
+            buzzer_select();
+          } else if (settings_main_cursor == SETTING_MAIN_PROFILES) {
+            current_mode = UI_MODE_SETTINGS_PROF;
+            settings_prof_cursor = 0;
+            settings_prof_field = 0;
+            display_init_profile_settings();
+            display_update_profile_settings(0, 0, 0);
+            buzzer_select();
+          } else if (settings_main_cursor == SETTING_MAIN_INFO) {
+            current_mode = UI_MODE_SETTINGS_INFO;
+            settings_info_cursor = 0;
+            display_init_info_settings();
+            display_update_info_settings(0, 0);
+            buzzer_select();
+          } else if (settings_main_cursor == SETTING_MAIN_EXIT) {
+            settings_save();
             current_mode = UI_MODE_BROWSE;
             display_init_dashboard(&husb_caps, focus_idx);
+            buzzer_select();
+          }
+        } else if (current_mode == UI_MODE_SETTINGS_POWER) {
+          if (settings_pwr_cursor == SETTING_PWR_BACK) {
+            current_mode = UI_MODE_SETTINGS;
+            settings_editing = false;
+            display_init_settings();
+            display_update_settings(SETTING_MAIN_POWER, SETTING_MAIN_POWER);
             buzzer_select();
           } else {
             settings_editing = !settings_editing;
             buzzer_select();
-            display_show_settings(settings_cursor, settings_editing);
+            display_update_power_settings(settings_pwr_cursor, settings_editing, settings_pwr_cursor);
           }
+        } else if (current_mode == UI_MODE_SETTINGS_DISP) {
+          if (settings_disp_cursor == SETTING_DISP_BACK) {
+            current_mode = UI_MODE_SETTINGS;
+            settings_editing = false;
+            display_init_settings();
+            display_update_settings(SETTING_MAIN_DISP, SETTING_MAIN_DISP);
+            buzzer_select();
+          } else {
+            settings_editing = !settings_editing;
+            buzzer_select();
+            display_update_disp_settings(settings_disp_cursor, settings_editing, settings_disp_cursor);
+          }
+        } else if (current_mode == UI_MODE_SETTINGS_PROF) {
+          if (settings_prof_cursor == CUSTOM_PROFILE_COUNT) {
+            /* [ BACK ] option */
+            current_mode = UI_MODE_SETTINGS;
+            display_init_settings();
+            display_update_settings(SETTING_MAIN_PROFILES, SETTING_MAIN_PROFILES);
+            buzzer_select();
+          } else {
+            /* Cycle field: 0 (select item) -> 1 (voltage) -> 2 (current) -> 0 */
+            settings_prof_field = (settings_prof_field + 1) % 3;
+            buzzer_select();
+            display_update_profile_settings(settings_prof_cursor, settings_prof_field, settings_prof_cursor);
+          }
+        } else if (current_mode == UI_MODE_SETTINGS_INFO) {
+          if (settings_info_cursor == SETTING_INFO_ADAPTER) {
+            husb238a_adapter_info_t ad_info;
+            husb238a_read_adapter_info(&ad_info);
+            current_mode = UI_MODE_SETTINGS_ADAPTER;
+            display_show_adapter_info(&ad_info);
+            buzzer_select();
+          } else if (settings_info_cursor == SETTING_INFO_BACK) {
+            current_mode = UI_MODE_SETTINGS;
+            display_init_settings();
+            display_update_settings(SETTING_MAIN_INFO, SETTING_MAIN_INFO);
+            buzzer_select();
+          }
+        } else if (current_mode == UI_MODE_SETTINGS_ADAPTER) {
+          /* Click returns to Info Submenu */
+          current_mode = UI_MODE_SETTINGS_INFO;
+          display_init_info_settings();
+          display_update_info_settings(settings_info_cursor, settings_info_cursor);
+          buzzer_select();
+        } else if (current_mode == UI_MODE_CUSTOM_SELECT) {
+          if (activate_custom_profile(custom_prof_cursor)) {
+            buzzer_pps_enter();
+          } else {
+            buzzer_tone(1500, 150);
+          }
+          current_mode = UI_MODE_BROWSE;
         } else if (current_mode == UI_MODE_PPS_SELECT) {
           /* Confirms selected PPS profile */
           selected_pps_idx = pps_profile_cursor;
@@ -474,6 +720,10 @@ int main(void) {
             } else {
               buzzer_tone(1500, 150);
             }
+          } else if (focus_idx == 9) {
+            /* Single click on Custom Profile in browse: enter profile picker */
+            current_mode = UI_MODE_CUSTOM_SELECT;
+            buzzer_select();
           }
         }
       }
@@ -498,6 +748,25 @@ int main(void) {
       }
       power_mw = (p > 0) ? (uint32_t)p : 0;
 
+      /* Accumulate Capacity (Ah), Energy (Wh), and Time (s) */
+      if (load_switch_on) {
+        if (last_energy_tick == 0) last_energy_tick = now;
+        uint32_t dt = now - last_energy_tick;
+        last_energy_tick = now;
+        if (c > 0) accum_ma_ms += (uint64_t)c * dt;
+        if (power_mw > 0) accum_mw_ms += (uint64_t)power_mw * dt;
+
+        if (last_sec_tick == 0) last_sec_tick = now;
+        if (now - last_sec_tick >= 1000) {
+          uint32_t el = (now - last_sec_tick) / 1000;
+          energy_sec += el;
+          last_sec_tick += el * 1000;
+        }
+      } else {
+        last_energy_tick = now;
+        last_sec_tick = now;
+      }
+
       /* Overcurrent and Overtemperature Safety Protection & Warnings */
       uint32_t ocp_limit = (uint32_t)g_settings.ocp_limit_ma;
       uint32_t ocp_warn = (ocp_limit * g_settings.ocp_warn_pct) / 100;
@@ -521,13 +790,16 @@ int main(void) {
         buzzer_tone(2400, 50);
       }
 
-      if (current_mode != UI_MODE_SETTINGS) {
+      if (current_mode < UI_MODE_SETTINGS) {
+        uint32_t ah_mah = (uint32_t)(accum_ma_ms / 3600000ULL);
+        uint32_t wh_mwh = (uint32_t)(accum_mw_ms / 3600000ULL);
         display_update_dashboard(vbus_mv, c, power_mw, temp_c10, adc_vbus_mv,
                                  &husb_caps, load_switch_on, focus_idx,
                                  (uint8_t)current_mode,
                                  (current_mode == UI_MODE_PPS_SELECT ? pps_profile_cursor : selected_pps_idx),
                                  (uint8_t)pps_active_field, pps_field_editing,
-                                 pps_target_mv, pps_target_ma, pps_step_mv);
+                                 pps_target_mv, pps_target_ma, pps_step_mv,
+                                 ah_mah, wh_mwh, energy_sec, custom_prof_cursor);
       }
     }
 
@@ -535,7 +807,7 @@ int main(void) {
     if (now - last_led_tick >= 50) {
       last_led_tick = now;
       ws2812b_update_status(now, vbus_mv, c, temp_c10,
-                            (current_mode == UI_MODE_PPS_SUBMENU || current_mode == UI_MODE_PPS_SELECT),
+                            (current_mode == UI_MODE_PPS_SUBMENU || current_mode == UI_MODE_PPS_SELECT || current_mode == UI_MODE_CUSTOM_SELECT),
                             husb_caps.in_epr_mode,
                             load_switch_on, adc_vbus_mv);
     }

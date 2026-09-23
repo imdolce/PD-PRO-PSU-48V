@@ -298,3 +298,118 @@ bool husb238a_exit_epr(void)
     HAL_Delay(200);
     return true;
 }
+
+bool husb238a_read_adapter_info(husb238a_adapter_info_t *info)
+{
+    if (!info) return false;
+    memset(info, 0, sizeof(husb238a_adapter_info_t));
+
+    husb238a_caps_t caps;
+    if (!husb238a_read_caps(&caps)) return false;
+
+    uint8_t status = 0, status1 = 0, type_reg = 0, src_cap_info = 0;
+    husb_read_byte(HUSB_REG_STATUS, &status);
+    husb_read_byte(HUSB_REG_STATUS1, &status1);
+    husb_read_byte(HUSB_REG_TYPE, &type_reg);
+    husb_read_byte(HUSB_REG_SOURCECAP_INFO, &src_cap_info);
+
+    info->attached = caps.attached;
+    info->in_epr_mode = caps.in_epr_mode;
+    info->epr_mode_capable = caps.epr_mode_capable;
+    info->pd_active = (status1 & (1 << 4)) != 0;
+
+    /* CC Line Orientation: TYPE (0x65) bit 7 (CC_RX_ACTIVE)
+     * 0: CC1 active (Normal orientation)
+     * 1: CC2 active (Flipped orientation)
+     */
+    info->cc_polarity = (type_reg & (1 << 7)) ? 2 : 1;
+
+    /* CC Advertised Current from STATUS (0x63) bits [2:1] (BC_LVL) */
+    uint8_t bc_lvl = (status >> 1) & 0x03;
+    switch (bc_lvl) {
+        case 1:  info->cc_advertised_ma = 1500; break;
+        case 2:
+        case 3:  info->cc_advertised_ma = 3000; break;
+        default: info->cc_advertised_ma = 500;  break;
+    }
+
+    /* Source Capability Flags from SOURCECAP_INFO (0x69) */
+    info->drd               = (src_cap_info & (1 << 1)) != 0;
+    info->usb_comms         = (src_cap_info & (1 << 2)) != 0;
+    info->drp               = (src_cap_info & (1 << 4)) != 0;
+    info->unconstrained_pwr = (src_cap_info & (1 << 5)) != 0;
+    info->vdm_supported     = (src_cap_info & (1 << 6)) != 0;
+
+    /* Active Contract */
+    info->contract_name       = caps.contract_name;
+    info->contract_voltage_mv = caps.contract_voltage_mv;
+    info->contract_current_ma = caps.contract_current_ma;
+    info->contract_power_mw   = ((uint32_t)caps.contract_voltage_mv * caps.contract_current_ma) / 1000UL;
+
+    /* Counts */
+    info->fixed_count       = caps.fixed_count;
+    info->pps_count         = caps.pps_count;
+    info->avs_detected      = caps.avs_pdo.detected;
+    info->epr_avs_detected  = caps.epr_avs_pdo.detected;
+
+    /* Find max power, voltage, current among all advertised PDOs */
+    uint32_t max_p_w = 0;
+    uint16_t max_v = 0;
+    uint16_t max_c = 0;
+
+    for (uint8_t i = 0; i < HUSB_FIXED_COUNT; i++) {
+        if (caps.fixed_pdos[i].detected) {
+            if (caps.fixed_pdos[i].voltage_mv > max_v) max_v = caps.fixed_pdos[i].voltage_mv;
+            if (caps.fixed_pdos[i].current_ma > max_c) max_c = caps.fixed_pdos[i].current_ma;
+            uint32_t pw = ((uint32_t)caps.fixed_pdos[i].voltage_mv * caps.fixed_pdos[i].current_ma) / 1000000UL;
+            if (pw > max_p_w) max_p_w = pw;
+        }
+    }
+
+    for (uint8_t p = 0; p < 3; p++) {
+        if (caps.pps_pdos[p].detected) {
+            if (caps.pps_pdos[p].max_mv > max_v) max_v = caps.pps_pdos[p].max_mv;
+            if (caps.pps_pdos[p].max_current_ma > max_c) max_c = caps.pps_pdos[p].max_current_ma;
+            uint32_t pw = ((uint32_t)caps.pps_pdos[p].max_mv * caps.pps_pdos[p].max_current_ma) / 1000000UL;
+            if (pw > max_p_w) max_p_w = pw;
+        }
+    }
+
+    if (caps.avs_pdo.detected && caps.avs_pdo.max_pdp_w > max_p_w) {
+        max_p_w = caps.avs_pdo.max_pdp_w;
+    }
+    if (caps.epr_avs_pdo.detected && caps.epr_avs_pdo.max_pdp_w > max_p_w) {
+        max_p_w = caps.epr_avs_pdo.max_pdp_w;
+    }
+
+    info->max_source_power_w = max_p_w;
+    info->max_voltage_mv     = max_v;
+    info->max_current_ma     = max_c;
+
+    /* Cable Type Inference from source capabilities & detected limits */
+    if (caps.epr_mode_capable || max_v >= 28000 || caps.epr_avs_pdo.detected) {
+        info->cable_max_voltage_v  = 50;
+        info->cable_max_current_ma = (max_c > 3000) ? max_c : 5000;
+        info->cable_type_str       = "EPR 240W (50V 5A)";
+    } else if (max_c > 3000) {
+        info->cable_max_voltage_v  = 20;
+        info->cable_max_current_ma = max_c;
+        info->cable_type_str       = "e-Marked 5A (100W)";
+    } else {
+        info->cable_max_voltage_v  = 20;
+        info->cable_max_current_ma = 3000;
+        info->cable_type_str       = "Standard 3A (60W)";
+    }
+
+    /* Read Manufacturer Info (VID / PID) from 0x8C..0x8F if available */
+    uint8_t mnf0 = 0, mnf1 = 0, mnf2 = 0, mnf3 = 0;
+    husb_read_byte(HUSB_REG_MNF_OFST0, &mnf0);
+    husb_read_byte(HUSB_REG_MNF_OFST1, &mnf1);
+    husb_read_byte(HUSB_REG_MNF_OFST2, &mnf2);
+    husb_read_byte(HUSB_REG_MNF_OFST3, &mnf3);
+
+    info->vid = ((uint16_t)mnf1 << 8) | mnf0;
+    info->pid = ((uint16_t)mnf3 << 8) | mnf2;
+
+    return true;
+}

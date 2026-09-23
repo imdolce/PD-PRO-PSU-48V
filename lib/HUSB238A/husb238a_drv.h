@@ -58,6 +58,10 @@ extern "C" {
 #define HUSB_REG_SRC_AVS_PDP        0x77
 #define HUSB_REG_EPR_AVS_PDP        0x78
 #define HUSB_REG_SRC_EPR_AVS        0x79
+#define HUSB_REG_MNF_OFST0          0x8C
+#define HUSB_REG_MNF_OFST1          0x8D
+#define HUSB_REG_MNF_OFST2          0x8E
+#define HUSB_REG_MNF_OFST3          0x8F
 
 /* Fixed PDO indices */
 typedef enum {
@@ -91,6 +95,8 @@ typedef enum {
 /* GO_COMMAND codes (register 0x18) */
 #define HUSB_GO_SELECT_PDO          0x01
 #define HUSB_GO_GET_SRC_CAP         0x04
+#define HUSB_GO_GET_MANUFACTURER_INFO 0x08
+#define HUSB_GO_DISCOVER_IDENTITY   0x09
 #define HUSB_GO_EPR_GET_SRC_CAP     0x18
 #define HUSB_GO_EPR_MODE_ENTER      0x19
 #define HUSB_GO_EPR_MODE_EXIT       0x1A
@@ -148,12 +154,55 @@ typedef struct {
     uint8_t pps_count;
 } husb238a_caps_t;
 
+/* Comprehensive Adapter & Cable Diagnostics */
+typedef struct {
+    /* Attachment & Protocol */
+    bool attached;
+    bool pd_active;
+    bool in_epr_mode;
+    bool epr_mode_capable;
+
+    /* Cable & CC Orientation */
+    uint8_t cc_polarity;             /* 1: CC1 (Normal), 2: CC2 (Flipped) */
+    uint16_t cc_advertised_ma;       /* 500, 1500, or 3000 mA from BC_LVL */
+    uint16_t cable_max_current_ma;   /* 3000 or 5000 mA */
+    uint16_t cable_max_voltage_v;    /* 20V (SPR) or 50V (EPR) */
+    const char *cable_type_str;      /* e.g. "Standard 3A (60W)", "e-Marked 5A (100W)", "EPR 5A (240W)" */
+
+    /* Source Capabilities & Flags */
+    bool drp;                        /* Dual-Role Power */
+    bool drd;                        /* Dual-Role Data */
+    bool usb_comms;                  /* USB Communications Capable */
+    bool unconstrained_pwr;          /* AC Wall Adapter / Unconstrained */
+    bool vdm_supported;              /* Vendor Defined Messages supported */
+
+    /* Manufacturer Info */
+    uint16_t vid;                    /* Vendor ID (0 if not reported) */
+    uint16_t pid;                    /* Product ID (0 if not reported) */
+
+    /* Portfolio Breakdown */
+    uint8_t fixed_count;
+    uint8_t pps_count;
+    bool avs_detected;
+    bool epr_avs_detected;
+    uint32_t max_source_power_w;     /* e.g. 65, 100, 140, 240 */
+    uint16_t max_voltage_mv;         /* e.g. 20000, 28000, 48000 */
+    uint16_t max_current_ma;         /* e.g. 3000, 5000 */
+
+    /* Active Contract */
+    const char *contract_name;
+    uint16_t contract_voltage_mv;
+    uint16_t contract_current_ma;
+    uint32_t contract_power_mw;
+} husb238a_adapter_info_t;
+
 /* API */
 bool     husb238a_init(void);
 uint8_t  husb238a_get_i2c_addr(void);
 bool     husb238a_is_present(void);
 bool     husb238a_refresh_source_caps(void);
 bool     husb238a_read_caps(husb238a_caps_t *caps);
+bool     husb238a_read_adapter_info(husb238a_adapter_info_t *info);
 
 bool     husb238a_request_fixed_pdo(uint8_t pdo_select_code);
 bool     husb238a_request_pps(uint8_t pps_num, uint16_t target_mv, uint16_t target_ma);
