@@ -34,9 +34,11 @@ static volatile int8_t enc_delta = 0;
 #define DEBOUNCE_MS 15
 
 static volatile uint8_t enc_btn_flag = 0;
+static volatile uint8_t enc_btn_long_flag = 0;
+static uint16_t enc_btn_hold_ms = 0;
+static bool enc_btn_long_fired = false;
+
 static volatile uint8_t load_btn_flag = 0;
-static uint8_t enc_btn_cnt  = 0;
-static uint8_t enc_btn_prev = 1;  /* idle high */
 static uint8_t load_btn_cnt  = 0;
 static uint8_t load_btn_prev = 1;
 
@@ -79,8 +81,30 @@ void input_poll(void)
         buzzer_click();
     }
 
-    /* Debounce buttons */
-    debounce_button(ENC_PORT, ENC_BTN_PIN, &enc_btn_cnt, &enc_btn_prev, &enc_btn_flag);
+    /* Debounce Encoder button (PB5) with 1.5s long-press detection */
+    uint8_t enc_pin = (HAL_GPIO_ReadPin(ENC_PORT, ENC_BTN_PIN) == GPIO_PIN_SET) ? 1 : 0;
+    if (enc_pin == 0) {
+        /* Pressed down (active low) */
+        if (enc_btn_hold_ms < 60000) {
+            enc_btn_hold_ms++;
+        }
+        if (enc_btn_hold_ms >= 1500 && !enc_btn_long_fired) {
+            enc_btn_long_fired = true;
+            enc_btn_long_flag = 1;
+        }
+    } else {
+        /* Released (idle high) */
+        if (enc_btn_hold_ms >= DEBOUNCE_MS) {
+            if (!enc_btn_long_fired) {
+                enc_btn_flag = 1;
+                buzzer_click();
+            }
+        }
+        enc_btn_hold_ms = 0;
+        enc_btn_long_fired = false;
+    }
+
+    /* Debounce Load switch button (PA15) */
     debounce_button(LOAD_BTN_PORT, LOAD_BTN_PIN, &load_btn_cnt, &load_btn_prev, &load_btn_flag);
 }
 
@@ -98,6 +122,20 @@ bool input_encoder_button_pressed(void)
         return true;
     }
     return false;
+}
+
+bool input_encoder_button_long_pressed(void)
+{
+    if (enc_btn_long_flag) {
+        enc_btn_long_flag = 0;
+        return true;
+    }
+    return false;
+}
+
+bool input_encoder_button_is_down(void)
+{
+    return (HAL_GPIO_ReadPin(ENC_PORT, ENC_BTN_PIN) == GPIO_PIN_RESET);
 }
 
 bool input_load_button_pressed(void)

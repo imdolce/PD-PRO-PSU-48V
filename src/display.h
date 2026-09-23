@@ -33,12 +33,17 @@ void display_update_dashboard(uint32_t vbus_mv, int32_t current_ma,
                               const husb238a_caps_t *caps,
                               bool load_on,
                               uint8_t focus_idx,
-                              bool in_pps_submenu,
+                              uint8_t ui_mode,
+                              uint8_t pps_profile_idx,
                               uint8_t pps_field_idx,
                               bool pps_field_editing,
                               uint16_t pps_target_mv,
                               uint16_t pps_target_ma,
                               uint16_t pps_step_mv);
+
+/* Settings Menu */
+void display_init_settings(void);
+void display_show_settings(uint8_t cursor_idx, bool editing);
 
 #ifdef __cplusplus
 }

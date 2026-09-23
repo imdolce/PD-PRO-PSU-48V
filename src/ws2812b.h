@@ -11,10 +11,13 @@ extern "C" {
 
 void ws2812b_init(void);
 void ws2812b_set_color(uint8_t r, uint8_t g, uint8_t b);
+void ws2812b_set_brightness(uint8_t percent); /* 0 .. 100 % in 5% increments */
+uint8_t ws2812b_get_brightness(void);
 
 /* High-level status updater according to power tier and safety state */
 void ws2812b_update_status(uint32_t now_ms, uint32_t vbus_mv, int32_t current_ma,
-                           int16_t temp_c10, bool is_pps_tune, bool is_epr_mode);
+                           int16_t temp_c10, bool is_pps_tune, bool is_epr_mode,
+                           bool load_on, uint32_t vin_adc_mv);
 
 /* Convenience status colors */
 #define WS_OFF()         ws2812b_set_color(0,   0,   0)

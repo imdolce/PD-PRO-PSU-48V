@@ -19,6 +19,18 @@
  * ============================================================================
  */
 
+/*
+ * ============================================================================
+ * POWER MONITOR SELECTION CONFIGURATION
+ * Uncomment ONE of the following to select active power monitor chip:
+ *   - USE_INA226 (Active drop-in replacement for testing <= 20V PDOs / PPS <= 21V, max 36V)
+ *   - USE_INA238 (Standard 48V EPR monitor, max 85V)
+ * Default: USE_INA238 (if neither is explicitly forced)
+ * ============================================================================
+ */
+#define USE_INA226
+// #define USE_INA238
+
 extern "C" {
 #include "analog.h"
 #include "buzzer.h"
@@ -26,8 +38,9 @@ extern "C" {
 #include "fonts.h"
 #include "husb238a_drv.h"
 #include "i2c_scan.h"
-#include "ina238.h"
+#include "power_monitor.h"
 #include "input.h"
+#include "settings.h"
 #include "stm32g0xx_it.h"
 #include "system_init.h"
 #include "ws2812b.h"
@@ -38,8 +51,10 @@ extern "C" {
 
 /* UI Navigation Modes */
 typedef enum {
-  UI_MODE_BROWSE,      /* Turning knob navigates 3x3 table; Click selects PDO */
-  UI_MODE_PPS_SUBMENU  /* In PPS Submenu: adjust Voltage, Current, mV Step */
+  UI_MODE_BROWSE,        /* Turning knob navigates 3x3 table; Click selects PDO */
+  UI_MODE_PPS_SELECT,    /* Selecting preferred PPS profile from available options */
+  UI_MODE_PPS_SUBMENU,   /* In PPS Submenu: adjust Voltage, Current, mV Step */
+  UI_MODE_SETTINGS       /* In Settings Menu: configure protections & calibrations */
 } ui_mode_t;
 
 /* PPS Submenu fields */
@@ -54,6 +69,14 @@ static husb238a_caps_t husb_caps;
 static bool load_switch_on = false;
 static ui_mode_t current_mode = UI_MODE_BROWSE;
 static uint8_t focus_idx = 0; /* 0..7: 5V..48V Fixed PDOs, 8: PPS */
+
+/* Settings Menu State */
+static uint8_t settings_cursor = 0;
+static bool settings_editing = false;
+
+/* PPS Configuration State */
+static uint8_t selected_pps_idx = 0;   /* 0: PPS1, 1: PPS2, 2: PPS3 */
+static uint8_t pps_profile_cursor = 0; /* Cursor in UI_MODE_PPS_SELECT */
 
 /* PPS Submenu Configuration State */
 static pps_field_t pps_active_field = PPS_FIELD_VOLT;
@@ -74,7 +97,7 @@ static void boot_diagnostics(void) {
   i2c_scan_result_t scan = i2c_scan_bus();
 
   /* 2. Init Drivers */
-  bool ina_ok = ina238_init();
+  bool ina_ok = pwr_mon_init();
   bool husb_ok = husb238a_init();
 
   /* 3. Sensor reads */
@@ -106,9 +129,19 @@ static void boot_capabilities_and_pdo_test(void) {
 
   /* Initialize PPS defaults from caps if available */
   if (husb_caps.pps_count > 0) {
-    pps_target_mv = husb_caps.pps_pdos[0].min_mv;
+    uint8_t best_idx = 0;
+    uint16_t highest_mv = 0;
+    for (uint8_t p = 0; p < husb_caps.pps_count && p < 3; p++) {
+      if (husb_caps.pps_pdos[p].detected && husb_caps.pps_pdos[p].max_mv > highest_mv) {
+        highest_mv = husb_caps.pps_pdos[p].max_mv;
+        best_idx = p;
+      }
+    }
+    selected_pps_idx = best_idx;
+    pps_profile_cursor = selected_pps_idx;
+    pps_target_mv = husb_caps.pps_pdos[selected_pps_idx].min_mv;
     if (pps_target_mv < 5000) pps_target_mv = 5000;
-    pps_target_ma = husb_caps.pps_pdos[0].max_current_ma;
+    pps_target_ma = husb_caps.pps_pdos[selected_pps_idx].max_current_ma;
     if (pps_target_ma == 0) pps_target_ma = 3000;
   }
 
@@ -129,6 +162,13 @@ static void boot_capabilities_and_pdo_test(void) {
       if (!husb_caps.fixed_pdos[i].detected)
         continue;
 
+#if defined(USE_INA226)
+      /* INA226 max VBUS is 36V! Skip testing EPR voltages (>= 28V) to protect hardware */
+      if (husb_caps.fixed_pdos[i].is_epr || husb_caps.fixed_pdos[i].voltage_mv > 21000) {
+        continue;
+      }
+#endif
+
       /* Enter EPR mode if negotiating >= 28V */
       if (husb_caps.fixed_pdos[i].is_epr && !epr_entered) {
         if (husb_caps.epr_mode_capable) {
@@ -146,8 +186,8 @@ static void boot_capabilities_and_pdo_test(void) {
           husb238a_request_fixed_pdo(husb_caps.fixed_pdos[i].pdo_select_code);
       HAL_Delay(350);
 
-      /* Measure voltage with INA238 */
-      int32_t measured = ina238_read_bus_voltage_mv();
+      /* Measure voltage with Power Monitor (INA226/INA238) */
+      int32_t measured = pwr_mon_read_bus_voltage_mv();
       if (measured < 0)
         measured = 0;
 
@@ -177,6 +217,7 @@ int main(void) {
   buzzer_init();
   ws2812b_init();
   display_init();
+  settings_init();
 
   /* Welcome Beep */
   buzzer_beep(40);
@@ -222,17 +263,52 @@ int main(void) {
 
     /* Load Switch Dedicated Button (PA15) */
     if (input_load_button_pressed()) {
-      load_switch_on = !load_switch_on;
-      HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN,
-                        load_switch_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
-      HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN,
-                        load_switch_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      /* If in settings, loading switch cannot be enabled */
+      if (current_mode != UI_MODE_SETTINGS) {
+        load_switch_on = !load_switch_on;
+        HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN,
+                          load_switch_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN,
+                          load_switch_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+      }
+    }
+
+    /* Long-Press Encoder Button (1.5s): Enter or Exit Settings Menu */
+    if (input_encoder_button_long_pressed()) {
+      if (current_mode != UI_MODE_SETTINGS) {
+        /* Safety: Automatically disable load switch upon entering Settings */
+        load_switch_on = false;
+        HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN, GPIO_PIN_RESET);
+
+        current_mode = UI_MODE_SETTINGS;
+        settings_cursor = 0;
+        settings_editing = false;
+        display_init_settings();
+        display_show_settings(settings_cursor, settings_editing);
+        buzzer_pps_enter();
+      } else {
+        /* Exit Settings back to Dashboard */
+        current_mode = UI_MODE_BROWSE;
+        display_init_dashboard(&husb_caps, focus_idx);
+        buzzer_pps_exit();
+      }
     }
 
     /* Rotary Encoder Navigation (PB3/PB4) */
     int8_t enc = input_get_encoder_delta();
     if (enc != 0) {
-      if (current_mode == UI_MODE_BROWSE) {
+      if (current_mode == UI_MODE_SETTINGS) {
+        if (!settings_editing) {
+          int16_t sc = (int16_t)settings_cursor + enc;
+          if (sc < 0) sc = SETTINGS_ITEM_COUNT - 1;
+          else if (sc >= SETTINGS_ITEM_COUNT) sc = 0;
+          settings_cursor = (uint8_t)sc;
+        } else {
+          settings_handle_knob(settings_cursor, settings_editing, enc);
+        }
+        display_show_settings(settings_cursor, settings_editing);
+      } else if (current_mode == UI_MODE_BROWSE) {
         /* In Browse Mode: Move focus cursor across 3x3 Table (8 Fixed PDOs + PPS) */
         int16_t max_choice = (husb_caps.pps_count > 0) ? 8 : 7;
         int16_t new_idx = (int16_t)focus_idx + enc;
@@ -243,6 +319,15 @@ int main(void) {
           new_idx = 0;
         }
         focus_idx = (uint8_t)new_idx;
+      } else if (current_mode == UI_MODE_PPS_SELECT) {
+        /* Navigate between available PPS profiles */
+        if (husb_caps.pps_count > 1) {
+          int8_t p = (int8_t)pps_profile_cursor + enc;
+          if (p < 0) p = husb_caps.pps_count - 1;
+          else if (p >= (int8_t)husb_caps.pps_count) p = 0;
+          pps_profile_cursor = (uint8_t)p;
+          buzzer_click();
+        }
       } else if (current_mode == UI_MODE_PPS_SUBMENU) {
         if (!pps_field_editing) {
           /* Navigate between the 3 Submenu Fields (0: Volt, 1: Curr, 2: Step) */
@@ -251,10 +336,10 @@ int main(void) {
           else if (f > 2) f = 0;
           pps_active_field = (pps_field_t)f;
         } else {
-          /* Adjust the selected parameter value */
+          /* Adjust the selected parameter value based on chosen profile limits */
           if (pps_active_field == PPS_FIELD_VOLT) {
-            uint16_t min_v = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[0].min_mv : 3300;
-            uint16_t max_v = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[0].max_mv : 21000;
+            uint16_t min_v = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[selected_pps_idx].min_mv : 3300;
+            uint16_t max_v = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[selected_pps_idx].max_mv : 21000;
             if (min_v < 3300) min_v = 3300;
             if (max_v > 21000) max_v = 21000;
 
@@ -264,10 +349,10 @@ int main(void) {
             pps_target_mv = (uint16_t)next_v;
 
             /* Immediately request updated PPS voltage */
-            husb238a_request_pps(1, pps_target_mv, pps_target_ma);
+            husb238a_request_pps(selected_pps_idx + 1, pps_target_mv, pps_target_ma);
             husb238a_read_caps(&husb_caps);
           } else if (pps_active_field == PPS_FIELD_CURR) {
-            uint16_t max_i = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[0].max_current_ma : 3000;
+            uint16_t max_i = (husb_caps.pps_count > 0) ? husb_caps.pps_pdos[selected_pps_idx].max_current_ma : 3000;
             if (max_i == 0) max_i = 3000;
 
             int32_t next_i = (int32_t)pps_target_ma + (enc * 50); /* 50 mA steps */
@@ -276,7 +361,7 @@ int main(void) {
             pps_target_ma = (uint16_t)next_i;
 
             /* Immediately request updated PPS current limit */
-            husb238a_request_pps(1, pps_target_mv, pps_target_ma);
+            husb238a_request_pps(selected_pps_idx + 1, pps_target_mv, pps_target_ma);
             husb238a_read_caps(&husb_caps);
           } else if (pps_active_field == PPS_FIELD_STEP) {
             int8_t s_idx = (int8_t)pps_step_opt_idx + enc;
@@ -302,32 +387,60 @@ int main(void) {
 
       if (is_double_click) {
         /* ---- Double-Click Action ---- */
-        if (current_mode == UI_MODE_PPS_SUBMENU) {
-          /* Exit fine tune submenu -> return to browse mode */
+        if (current_mode == UI_MODE_SETTINGS) {
+          /* Exit settings on double click */
+          current_mode = UI_MODE_BROWSE;
+          display_init_dashboard(&husb_caps, focus_idx);
+          buzzer_pps_exit();
+        } else if (current_mode == UI_MODE_PPS_SUBMENU || current_mode == UI_MODE_PPS_SELECT) {
+          /* Exit fine tune submenu / select -> return to browse mode */
           current_mode = UI_MODE_BROWSE;
           pps_field_editing = false;
           buzzer_pps_exit(); /* Falling tone */
         } else if (current_mode == UI_MODE_BROWSE) {
-          /* If PPS option is focused or PPS contract is active, double-click enters fine-tune! */
+          /* If PPS option is focused or PPS contract is active, double-click enters PPS select */
           if (focus_idx == 8 || (husb_caps.contract_code >= 0x06 && husb_caps.contract_code <= 0x08)) {
             if (husb_caps.pps_count > 0) {
-              current_mode = UI_MODE_PPS_SUBMENU;
-              pps_active_field = PPS_FIELD_VOLT;
-              pps_field_editing = false;
               focus_idx = 8;
-              buzzer_pps_enter(); /* Rising tone */
-
-              /* Ensure PPS mode is actively requested on entry */
-              if (!(husb_caps.contract_code >= 0x06 && husb_caps.contract_code <= 0x08)) {
-                husb238a_request_pps(1, pps_target_mv, pps_target_ma);
-                husb238a_read_caps(&husb_caps);
-              }
+              current_mode = UI_MODE_PPS_SELECT;
+              pps_profile_cursor = selected_pps_idx;
+              buzzer_select();
             }
           }
         }
       } else {
         /* ---- Single-Click Action ---- */
-        if (current_mode == UI_MODE_PPS_SUBMENU) {
+        if (current_mode == UI_MODE_SETTINGS) {
+          if (settings_cursor == SETTING_SAVE_EXIT) {
+            current_mode = UI_MODE_BROWSE;
+            display_init_dashboard(&husb_caps, focus_idx);
+            buzzer_select();
+          } else {
+            settings_editing = !settings_editing;
+            buzzer_select();
+            display_show_settings(settings_cursor, settings_editing);
+          }
+        } else if (current_mode == UI_MODE_PPS_SELECT) {
+          /* Confirms selected PPS profile */
+          selected_pps_idx = pps_profile_cursor;
+          uint16_t min_v = husb_caps.pps_pdos[selected_pps_idx].min_mv;
+          uint16_t max_v = husb_caps.pps_pdos[selected_pps_idx].max_mv;
+          uint16_t max_i = husb_caps.pps_pdos[selected_pps_idx].max_current_ma;
+
+          if (pps_target_mv < min_v) pps_target_mv = min_v;
+          if (pps_target_mv > max_v) pps_target_mv = max_v;
+          if (pps_target_ma > max_i || pps_target_ma == 0) pps_target_ma = max_i;
+
+          /* Request active PPS profile */
+          husb238a_request_pps(selected_pps_idx + 1, pps_target_mv, pps_target_ma);
+          husb238a_read_caps(&husb_caps);
+
+          /* Switch to fine tune submenu */
+          current_mode = UI_MODE_PPS_SUBMENU;
+          pps_active_field = PPS_FIELD_VOLT;
+          pps_field_editing = false;
+          buzzer_pps_enter();
+        } else if (current_mode == UI_MODE_PPS_SUBMENU) {
           /* Toggle select / unselect on the active field */
           pps_field_editing = !pps_field_editing;
           buzzer_select();
@@ -335,6 +448,13 @@ int main(void) {
           if (focus_idx < 8) {
             /* User confirmed a Fixed PDO */
             if (husb_caps.fixed_pdos[focus_idx].detected) {
+#if defined(USE_INA226)
+              if (husb_caps.fixed_pdos[focus_idx].is_epr || husb_caps.fixed_pdos[focus_idx].voltage_mv > 21000) {
+                /* Safe clamp: INA226 max VBUS is 36V; refuse EPR voltages >= 28V */
+                buzzer_tone(1500, 150);
+                continue;
+              }
+#endif
               /* Check if EPR transition needed (>=28V) */
               if (husb_caps.fixed_pdos[focus_idx].is_epr && !husb_caps.in_epr_mode) {
                 if (husb_caps.epr_mode_capable) {
@@ -344,10 +464,16 @@ int main(void) {
               husb238a_request_fixed_pdo(husb_caps.fixed_pdos[focus_idx].pdo_select_code);
               husb238a_read_caps(&husb_caps);
             }
-          } else if (focus_idx == 8 && husb_caps.pps_count > 0) {
-            /* Single click on PPS: activate PPS contract at target voltage & current */
-            husb238a_request_pps(1, pps_target_mv, pps_target_ma);
-            husb238a_read_caps(&husb_caps);
+          } else if (focus_idx == 8) {
+            /* Single click on PPS in browse: present all PPS options! */
+            if (husb_caps.pps_count > 0) {
+              current_mode = UI_MODE_PPS_SELECT;
+              pps_profile_cursor = selected_pps_idx;
+              if (pps_profile_cursor >= husb_caps.pps_count) pps_profile_cursor = 0;
+              buzzer_select();
+            } else {
+              buzzer_tone(1500, 150);
+            }
           }
         }
       }
@@ -359,26 +485,59 @@ int main(void) {
     if (now - last_fast_tick >= 150) {
       last_fast_tick = now;
 
-      int32_t v = ina238_read_bus_voltage_mv();
-      c = ina238_read_current_ma();
-      int32_t p = ina238_read_power_mw();
+      int32_t v = pwr_mon_read_bus_voltage_mv();
+      c = pwr_mon_read_current_ma();
+      int32_t p = pwr_mon_read_power_mw();
 
-      vbus_mv = (v > 0) ? (uint32_t)v : 0;
+      /* Apply calibrated VBUS trim offset */
+      if (v > 0) {
+        int32_t tv = v + g_settings.vbus_trim_mv;
+        vbus_mv = (tv > 0) ? (uint32_t)tv : 0;
+      } else {
+        vbus_mv = 0;
+      }
       power_mw = (p > 0) ? (uint32_t)p : 0;
 
-      display_update_dashboard(vbus_mv, c, power_mw, temp_c10, adc_vbus_mv,
-                               &husb_caps, load_switch_on, focus_idx,
-                               (current_mode == UI_MODE_PPS_SUBMENU),
-                               (uint8_t)pps_active_field, pps_field_editing,
-                               pps_target_mv, pps_target_ma, pps_step_mv);
+      /* Overcurrent and Overtemperature Safety Protection & Warnings */
+      uint32_t ocp_limit = (uint32_t)g_settings.ocp_limit_ma;
+      uint32_t ocp_warn = (ocp_limit * g_settings.ocp_warn_pct) / 100;
+      int16_t otp_limit_c10 = g_settings.otp_threshold_c * 10;
+
+      bool ocp_trip = (load_switch_on && c >= (int32_t)ocp_limit);
+      bool otp_trip = (load_switch_on && temp_c10 >= otp_limit_c10);
+      bool ocp_warn_active = (load_switch_on && !ocp_trip && c >= (int32_t)ocp_warn);
+
+      if (ocp_trip || otp_trip) {
+        load_switch_on = false;
+        HAL_GPIO_WritePin(LOAD_SW_PORT, LOAD_SW_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_IND_PORT, LED_IND_PIN, GPIO_PIN_RESET);
+        buzzer_beep(200);
+        WS_RED();
+      }
+
+      static uint32_t last_warn_beep = 0;
+      if (ocp_warn_active && (now - last_warn_beep >= 800)) {
+        last_warn_beep = now;
+        buzzer_tone(2400, 50);
+      }
+
+      if (current_mode != UI_MODE_SETTINGS) {
+        display_update_dashboard(vbus_mv, c, power_mw, temp_c10, adc_vbus_mv,
+                                 &husb_caps, load_switch_on, focus_idx,
+                                 (uint8_t)current_mode,
+                                 (current_mode == UI_MODE_PPS_SELECT ? pps_profile_cursor : selected_pps_idx),
+                                 (uint8_t)pps_active_field, pps_field_editing,
+                                 pps_target_mv, pps_target_ma, pps_step_mv);
+      }
     }
 
     /* LED Update (50ms): Fluid Breathing & Status Monitoring */
     if (now - last_led_tick >= 50) {
       last_led_tick = now;
       ws2812b_update_status(now, vbus_mv, c, temp_c10,
-                            (current_mode == UI_MODE_PPS_SUBMENU),
-                            husb_caps.in_epr_mode);
+                            (current_mode == UI_MODE_PPS_SUBMENU || current_mode == UI_MODE_PPS_SELECT),
+                            husb_caps.in_epr_mode,
+                            load_switch_on, adc_vbus_mv);
     }
 
     /* Slow Update (500ms): Thermals & Analog Sense */

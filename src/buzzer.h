@@ -17,6 +17,8 @@ void buzzer_pps_enter(void);  /* Rising chirp for entering fine-tune */
 void buzzer_pps_exit(void);   /* Falling chirp for exiting fine-tune */
 void buzzer_select(void);     /* High tone for select/unselect */
 void buzzer_poll_1ms(void);
+void buzzer_set_mode(uint8_t mode); /* 0: ALL_ON, 1: ALARM_ONLY, 2: MUTE */
+uint8_t buzzer_get_mode(void);
 
 #ifdef __cplusplus
 }

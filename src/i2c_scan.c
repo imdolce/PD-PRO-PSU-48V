@@ -5,7 +5,28 @@
 static const char* identify_device(uint8_t addr)
 {
     switch (addr) {
-        case 0x40: return "INA238 Power Monitor";
+        case 0x40: {
+            uint8_t buf[2];
+            /* Test INA226: Register 0xFF is Die ID (0x2260) */
+            if (HAL_I2C_Mem_Read(&hi2c1, 0x40 << 1, 0xFF, I2C_MEMADD_SIZE_8BIT, buf, 2, 20) == HAL_OK) {
+                uint16_t id = ((uint16_t)buf[0] << 8) | buf[1];
+                if ((id & 0xFFF0) == 0x2260) {
+                    return "INA226 Power Mon";
+                }
+            }
+            /* Test INA238: Register 0x3F is Device ID (0x2381 / 0x2382) */
+            if (HAL_I2C_Mem_Read(&hi2c1, 0x40 << 1, 0x3F, I2C_MEMADD_SIZE_8BIT, buf, 2, 20) == HAL_OK) {
+                uint16_t id = ((uint16_t)buf[0] << 8) | buf[1];
+                if ((id & 0xFF00) == 0x2300) {
+                    return "INA238 Power Mon";
+                }
+            }
+#if defined(USE_INA226)
+            return "INA226 Power Mon";
+#else
+            return "INA238 Power Mon";
+#endif
+        }
         case 0x62: return "HUSB238A PD (VDD)";
         case 0x42: return "HUSB238A PD (GND)";
         case 0x3C:
