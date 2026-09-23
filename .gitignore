@@ -5,3 +5,6 @@
 .vscode/ipch
 .claude
 scripts
+ina2xx.c
+ina238.c
+complie_commands.json
