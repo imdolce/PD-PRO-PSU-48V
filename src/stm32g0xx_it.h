@@ -1,4 +1,4 @@
-/* stm32g0xx_it.h */
+/* stm32g0xx_it.h — Interrupt & fault handler declarations */
 #ifndef STM32G0XX_IT_H
 #define STM32G0XX_IT_H
 
@@ -6,9 +6,10 @@
 extern "C" {
 #endif
 
+void NMI_Handler(void);
+void HardFault_Handler(void);
 void SysTick_Handler(void);
 void TIM17_IRQHandler(void);
-void DMA1_Channel1_IRQHandler(void);
 
 #ifdef __cplusplus
 }

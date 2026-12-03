@@ -1,4 +1,4 @@
-/* husb238a_drv.h — Fast, complete HUSB238A USB PD & EPR Sink driver */
+/* husb238a_drv.h — HUSB238A USB PD 3.1 & EPR Sink driver */
 #ifndef HUSB238A_DRV_H
 #define HUSB238A_DRV_H
 
@@ -58,6 +58,8 @@ extern "C" {
 #define HUSB_REG_SRC_AVS_PDP        0x77
 #define HUSB_REG_EPR_AVS_PDP        0x78
 #define HUSB_REG_SRC_EPR_AVS        0x79
+#define HUSB_REG_VBUS_MEASUREMENT   0x87
+#define HUSB_REG_SRC_ALERT          0x88
 #define HUSB_REG_MNF_OFST0          0x8C
 #define HUSB_REG_MNF_OFST1          0x8D
 #define HUSB_REG_MNF_OFST2          0x8E
@@ -93,23 +95,23 @@ typedef enum {
 #define HUSB_SEL_EPR_AVS     0x1E
 
 /* GO_COMMAND codes (register 0x18) */
-#define HUSB_GO_SELECT_PDO          0x01
-#define HUSB_GO_GET_SRC_CAP         0x04
+#define HUSB_GO_SELECT_PDO           0x01
+#define HUSB_GO_GET_SRC_CAP          0x04
 #define HUSB_GO_GET_MANUFACTURER_INFO 0x08
-#define HUSB_GO_DISCOVER_IDENTITY   0x09
-#define HUSB_GO_EPR_GET_SRC_CAP     0x18
-#define HUSB_GO_EPR_MODE_ENTER      0x19
-#define HUSB_GO_EPR_MODE_EXIT       0x1A
-#define HUSB_GO_SOFT_RESET          0x1D
-#define HUSB_GO_HARD_RESET          0x1E
+#define HUSB_GO_DISCOVER_IDENTITY    0x09
+#define HUSB_GO_EPR_GET_SRC_CAP      0x18
+#define HUSB_GO_EPR_MODE_ENTER       0x19
+#define HUSB_GO_EPR_MODE_EXIT        0x1A
+#define HUSB_GO_SOFT_RESET           0x1D
+#define HUSB_GO_HARD_RESET           0x1E
 
 /* Fixed PDO description */
 typedef struct {
     uint16_t voltage_mv;
     uint16_t current_ma;
-    bool detected;
-    bool is_epr;
-    uint8_t pdo_select_code;
+    bool     detected;
+    bool     is_epr;
+    uint8_t  pdo_select_code;
 } husb_fixed_pdo_info_t;
 
 /* PPS PDO description */
@@ -117,8 +119,8 @@ typedef struct {
     uint16_t min_mv;
     uint16_t max_mv;
     uint16_t max_current_ma;
-    bool detected;
-    uint8_t pdo_select_code;
+    bool     detected;
+    uint8_t  pdo_select_code;
 } husb_pps_pdo_info_t;
 
 /* AVS PDO description */
@@ -126,86 +128,106 @@ typedef struct {
     uint16_t min_mv;
     uint16_t max_mv;
     uint16_t max_pdp_w;
-    bool detected;
-    bool is_epr;
-    uint8_t pdo_select_code;
+    bool     detected;
+    bool     is_epr;
+    uint8_t  pdo_select_code;
 } husb_avs_pdo_info_t;
+
+/* HUSB238A hardware fault & source alert status */
+typedef struct {
+    bool attached;
+    bool tsd;              /* HUSB238A internal thermal shutdown */
+    bool chip_fault;       /* STATUS1.FAULT */
+    bool vbus_ov;          /* INTERRUPT1.I_VBUS_OV */
+    bool vbus_uv;          /* INTERRUPT2.I_VBUS_UV */
+    bool detach_event;     /* INTERRUPT1.I_DETACH */
+    bool exit_epr_event;   /* INTERRUPT.I_Exit_EPR */
+    bool src_alert_ovp;    /* SRC_ALERT.OVP_EVENT */
+    bool src_alert_otp;    /* SRC_ALERT.OTP_EVENT */
+    bool src_alert_ocp;    /* SRC_ALERT.OCP_EVENT */
+} husb238a_faults_t;
 
 /* Full capabilities snapshot */
 typedef struct {
-    bool attached;
-    bool in_epr_mode;
-    bool epr_mode_capable;
-    bool ams_busy;
-    
+    bool     attached;
+    bool     in_epr_mode;
+    bool     epr_mode_capable;
+    bool     epr_caps_cached;
+    bool     ams_busy;
+
     /* Active contract */
-    uint8_t contract_code;         /* from 0x67 [7:4] */
+    uint8_t     contract_code;         /* from 0x67 [7:4] */
     const char *contract_name;
-    uint16_t contract_voltage_mv;
-    uint16_t contract_current_ma;
-    
+    uint16_t    contract_voltage_mv;
+    uint16_t    contract_current_ma;
+
     /* Available PDOs */
     husb_fixed_pdo_info_t fixed_pdos[HUSB_FIXED_COUNT];
     husb_pps_pdo_info_t   pps_pdos[3];
     husb_avs_pdo_info_t   avs_pdo;
     husb_avs_pdo_info_t   epr_avs_pdo;
-    
-    uint8_t fixed_count;
-    uint8_t pps_count;
+
+    uint8_t  fixed_count;
+    uint8_t  pps_count;
+    uint32_t caps_signature;           /* Changes whenever PDO availability/ratings change */
 } husb238a_caps_t;
 
 /* Comprehensive Adapter & Cable Diagnostics */
 typedef struct {
-    /* Attachment & Protocol */
-    bool attached;
-    bool pd_active;
-    bool in_epr_mode;
-    bool epr_mode_capable;
+    bool     attached;
+    bool     pd_active;
+    bool     in_epr_mode;
+    bool     epr_mode_capable;
 
-    /* Cable & CC Orientation */
-    uint8_t cc_polarity;             /* 1: CC1 (Normal), 2: CC2 (Flipped) */
-    uint16_t cc_advertised_ma;       /* 500, 1500, or 3000 mA from BC_LVL */
-    uint16_t cable_max_current_ma;   /* 3000 or 5000 mA */
-    uint16_t cable_max_voltage_v;    /* 20V (SPR) or 50V (EPR) */
-    const char *cable_type_str;      /* e.g. "Standard 3A (60W)", "e-Marked 5A (100W)", "EPR 5A (240W)" */
+    bool     cc_pd_busy;             /* TYPE[7] CC_RX_ACTIVE (true = PD traffic active) */
+    uint16_t cc_advertised_ma;       /* 500, 1500, or 3000 mA from STATUS.BC_LVL */
+    uint16_t cable_max_current_ma;
+    uint16_t cable_max_voltage_v;
+    const char *cable_type_str;
 
-    /* Source Capabilities & Flags */
-    bool drp;                        /* Dual-Role Power */
-    bool drd;                        /* Dual-Role Data */
-    bool usb_comms;                  /* USB Communications Capable */
-    bool unconstrained_pwr;          /* AC Wall Adapter / Unconstrained */
-    bool vdm_supported;              /* Vendor Defined Messages supported */
+    bool     drp;
+    bool     drd;
+    bool     usb_comms;
+    bool     unconstrained_pwr;
+    bool     vdm_supported;
 
-    /* Manufacturer Info */
-    uint16_t vid;                    /* Vendor ID (0 if not reported) */
-    uint16_t pid;                    /* Product ID (0 if not reported) */
+    uint16_t vid;
+    uint16_t pid;
 
-    /* Portfolio Breakdown */
-    uint8_t fixed_count;
-    uint8_t pps_count;
-    bool avs_detected;
-    bool epr_avs_detected;
-    uint32_t max_source_power_w;     /* e.g. 65, 100, 140, 240 */
-    uint16_t max_voltage_mv;         /* e.g. 20000, 28000, 48000 */
-    uint16_t max_current_ma;         /* e.g. 3000, 5000 */
+    uint8_t  fixed_count;
+    uint8_t  pps_count;
+    bool     avs_detected;
+    bool     epr_avs_detected;
+    uint32_t max_source_power_w;
+    uint16_t max_voltage_mv;
+    uint16_t max_current_ma;
 
-    /* Active Contract */
     const char *contract_name;
     uint16_t contract_voltage_mv;
     uint16_t contract_current_ma;
     uint32_t contract_power_mw;
 } husb238a_adapter_info_t;
 
-/* API */
+/* Pure register decode helpers (exposed for unit testing) */
+uint16_t husb238a_decode_contract_current_ma(uint8_t contract_code, uint8_t contract1_reg, uint8_t bc_lvl);
+uint16_t husb238a_decode_pps_min_mv(uint8_t pps_v_reg);
+uint16_t husb238a_decode_avs_min_mv(uint8_t avs_reg);
+uint16_t husb238a_decode_bc_lvl_ma(uint8_t bc_lvl);
+
+/* Driver API */
 bool     husb238a_init(void);
 uint8_t  husb238a_get_i2c_addr(void);
 bool     husb238a_is_present(void);
 bool     husb238a_refresh_source_caps(void);
+bool     husb238a_discover_epr_caps(void);
+void     husb238a_invalidate_epr_cache(void);
 bool     husb238a_read_caps(husb238a_caps_t *caps);
+bool     husb238a_read_faults(husb238a_faults_t *faults);
 bool     husb238a_read_adapter_info(husb238a_adapter_info_t *info);
 
 bool     husb238a_request_fixed_pdo(uint8_t pdo_select_code);
 bool     husb238a_request_pps(uint8_t pps_num, uint16_t target_mv, uint16_t target_ma);
+bool     husb238a_request_epr_avs(uint16_t target_mv, uint16_t target_ma);
 bool     husb238a_enter_epr(void);
 bool     husb238a_exit_epr(void);
 

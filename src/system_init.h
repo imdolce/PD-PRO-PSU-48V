@@ -1,4 +1,4 @@
-/* system_init.h — Peripheral handles and init */
+/* system_init.h — Peripheral handles, pin map, watchdog, and I2C recovery */
 #ifndef SYSTEM_INIT_H
 #define SYSTEM_INIT_H
 
@@ -6,14 +6,15 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "stm32g0xx_hal.h"
 
 /* Peripheral handles (defined in system_init.c) */
 extern SPI_HandleTypeDef  hspi1;
 extern I2C_HandleTypeDef  hi2c1;
 extern ADC_HandleTypeDef  hadc1;
-extern TIM_HandleTypeDef  htim16;
-extern DMA_HandleTypeDef  hdma_tim16_ch1;
+extern TIM_HandleTypeDef  htim1;  /* Buzzer hardware PWM on PA11 (TIM1_CH4) */
 
 /* Pin definitions */
 #define ENC_A_PIN        GPIO_PIN_3
@@ -44,6 +45,11 @@ extern DMA_HandleTypeDef  hdma_tim16_ch1;
 
 void System_Init(void);
 void Backlight_Set(uint8_t percent);
+void I2C1_BusRecover(void);
+void Watchdog_Init(void);
+void Watchdog_Refresh(void);
+void System_DelayMs(uint32_t ms);
+void Timer17_Pause(bool pause);
 
 #ifdef __cplusplus
 }

@@ -1,14 +1,16 @@
-/* settings.c — System configuration & calibration implementation */
+/* settings.c — System configuration & Flash Page 31 persistence */
 #include "settings.h"
 #include "system_init.h"
 #include "buzzer.h"
 #include "ws2812b.h"
 #include <string.h>
 
-/* Top page of 64KB Flash on STM32G031 (Page 31: 0x0800F800 .. 0x0800FFFF, 2KB) */
+/* Reserved top page of 64KB Flash on STM32G031 (Page 31: 0x0800F800..0x0800FFFF)
+ * Protected by stm32g031g8_psu.ld (FLASH LENGTH = 62K).
+ */
 #define SETTINGS_FLASH_PAGE        31U
 #define SETTINGS_FLASH_ADDR        0x0800F800UL
-#define SETTINGS_FLASH_MAGIC       0x50535531UL  /* 'P', 'S', 'U', '1' */
+#define SETTINGS_FLASH_MAGIC       0x50535531UL  /* "PSU1" */
 #define SETTINGS_FLASH_VERSION     1U
 
 typedef struct {
@@ -18,6 +20,9 @@ typedef struct {
     psu_settings_t data;
 } __attribute__((packed)) settings_flash_record_t;
 
+_Static_assert(sizeof(settings_flash_record_t) <= (16U * sizeof(uint64_t)),
+               "settings_flash_record_t exceeds dwords[16] buffer");
+
 psu_settings_t g_settings;
 
 static uint16_t settings_calc_checksum(const void *data, size_t len)
@@ -26,10 +31,10 @@ static uint16_t settings_calc_checksum(const void *data, size_t len)
     uint16_t sum1 = 0;
     uint16_t sum2 = 0;
     for (size_t i = 0; i < len; i++) {
-        sum1 = (sum1 + p[i]) % 255;
-        sum2 = (sum2 + sum1) % 255;
+        sum1 = (uint16_t)((sum1 + p[i]) % 255U);
+        sum2 = (uint16_t)((sum2 + sum1) % 255U);
     }
-    return (sum2 << 8) | sum1;
+    return (uint16_t)((sum2 << 8) | sum1);
 }
 
 void settings_set_defaults(void)
@@ -43,14 +48,14 @@ void settings_set_defaults(void)
     g_settings.vbus_trim_mv       = 0;     /* 0.00 V offset */
 
     static const custom_power_profile_t default_profs[CUSTOM_PROFILE_COUNT] = {
-        { 5000, 3000 },  /* P01: 5.00V 3.00A */
-        { 9000, 3000 },  /* P02: 9.00V 3.00A */
+        {  5000, 3000 }, /* P01:  5.00V 3.00A */
+        {  9000, 3000 }, /* P02:  9.00V 3.00A */
         { 12000, 3000 }, /* P03: 12.00V 3.00A */
         { 15000, 3000 }, /* P04: 15.00V 3.00A */
         { 20000, 3000 }, /* P05: 20.00V 3.00A */
-        { 3300, 2000 },  /* P06: 3.30V 2.00A */
-        { 5200, 2500 },  /* P07: 5.20V 2.50A */
-        { 8400, 2000 },  /* P08: 8.40V 2.00A */
+        {  3300, 2000 }, /* P06:  3.30V 2.00A */
+        {  5200, 2500 }, /* P07:  5.20V 2.50A */
+        {  8400, 2000 }, /* P08:  8.40V 2.00A */
         { 12600, 2000 }, /* P09: 12.60V 2.00A */
         { 16800, 2000 }, /* P10: 16.80V 2.00A */
     };
@@ -63,20 +68,26 @@ bool settings_save(void)
 {
     settings_flash_record_t record;
     memset(&record, 0, sizeof(record));
-    record.magic = SETTINGS_FLASH_MAGIC;
-    record.version = SETTINGS_FLASH_VERSION;
-    record.data = g_settings;
+    record.magic    = SETTINGS_FLASH_MAGIC;
+    record.version  = SETTINGS_FLASH_VERSION;
+    record.data     = g_settings;
     record.checksum = settings_calc_checksum(&record.data, sizeof(record.data));
 
-    /* Buffer aligned to 64-bit doublewords (STM32G0 requirement) */
+    /* Dirty check: skip Flash erase/program if existing record is already identical */
+    const settings_flash_record_t *existing = (const settings_flash_record_t *)SETTINGS_FLASH_ADDR;
+    if (memcmp(existing, &record, sizeof(record)) == 0) {
+        return true;
+    }
+
     uint64_t dwords[16];
     memset(dwords, 0xFF, sizeof(dwords));
     memcpy(dwords, &record, sizeof(record));
-    size_t num_dwords = (sizeof(record) + 7) / 8;
+    size_t num_dwords = (sizeof(record) + 7U) / 8U;
 
+    Watchdog_Refresh();
+    Timer17_Pause(true);
     HAL_FLASH_Unlock();
 
-    /* Clear all error and status flags before erase */
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_OPTVERR);
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_FASTERR);
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_MISERR);
@@ -88,62 +99,59 @@ bool settings_save(void)
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_OPERR);
     __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP);
 
-    FLASH_EraseInitTypeDef erase;
+    FLASH_EraseInitTypeDef erase = {0};
     erase.TypeErase = FLASH_TYPEERASE_PAGES;
     erase.Banks     = FLASH_BANK_1;
     erase.Page      = SETTINGS_FLASH_PAGE;
     erase.NbPages   = 1;
 
     uint32_t page_error = 0;
-    if (HAL_FLASHEx_Erase(&erase, &page_error) != HAL_OK) {
-        HAL_FLASH_Lock();
-        return false;
-    }
+    bool ok = (HAL_FLASHEx_Erase(&erase, &page_error) == HAL_OK);
 
-    uint32_t addr = SETTINGS_FLASH_ADDR;
-    for (size_t i = 0; i < num_dwords; i++) {
-        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr, dwords[i]) != HAL_OK) {
-            HAL_FLASH_Lock();
-            return false;
+    if (ok) {
+        uint32_t addr = SETTINGS_FLASH_ADDR;
+        for (size_t i = 0; i < num_dwords; i++) {
+            if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr, dwords[i]) != HAL_OK) {
+                ok = false;
+                break;
+            }
+            addr += 8U;
         }
-        addr += 8;
     }
 
     HAL_FLASH_Lock();
-    return true;
+    Timer17_Pause(false);
+    Watchdog_Refresh();
+
+    if (!ok) return false;
+    return (memcmp(existing, &record, sizeof(record)) == 0);
 }
 
 bool settings_load(void)
 {
-    const settings_flash_record_t *rec = (const settings_flash_record_t *)SETTINGS_FLASH_ADDR;
+    settings_flash_record_t rec;
+    memcpy(&rec, (const void *)SETTINGS_FLASH_ADDR, sizeof(rec));
 
-    if (rec->magic != SETTINGS_FLASH_MAGIC) {
-        return false;
-    }
-    if (rec->version != SETTINGS_FLASH_VERSION) {
-        return false;
-    }
+    if (rec.magic != SETTINGS_FLASH_MAGIC) return false;
+    if (rec.version != SETTINGS_FLASH_VERSION) return false;
 
-    uint16_t chk = settings_calc_checksum(&rec->data, sizeof(rec->data));
-    if (chk != rec->checksum) {
-        return false;
-    }
+    uint16_t chk = settings_calc_checksum(&rec.data, sizeof(rec.data));
+    if (chk != rec.checksum) return false;
 
-    /* Validate sanity of individual fields */
-    if (rec->data.otp_threshold_c < 45 || rec->data.otp_threshold_c > 85) return false;
-    if (rec->data.ocp_limit_ma < 500 || rec->data.ocp_limit_ma > 5000) return false;
-    if (rec->data.ocp_warn_pct < 50 || rec->data.ocp_warn_pct > 95) return false;
-    if (rec->data.buzzer_mode > 2) return false;
-    if (rec->data.lcd_backlight_pct < 10 || rec->data.lcd_backlight_pct > 100) return false;
-    if (rec->data.ws2812b_bright_pct > 100) return false;
-    if (rec->data.vbus_trim_mv < -2000 || rec->data.vbus_trim_mv > 2000) return false;
+    if (rec.data.otp_threshold_c < 45 || rec.data.otp_threshold_c > 85) return false;
+    if (rec.data.ocp_limit_ma < 500 || rec.data.ocp_limit_ma > 5000) return false;
+    if (rec.data.ocp_warn_pct < 50 || rec.data.ocp_warn_pct > 95) return false;
+    if (rec.data.buzzer_mode > 2) return false;
+    if (rec.data.lcd_backlight_pct < 10 || rec.data.lcd_backlight_pct > 100) return false;
+    if (rec.data.ws2812b_bright_pct > 100) return false;
+    if (rec.data.vbus_trim_mv < -2000 || rec.data.vbus_trim_mv > 2000) return false;
 
     for (uint8_t i = 0; i < CUSTOM_PROFILE_COUNT; i++) {
-        if (rec->data.profiles[i].voltage_mv < 3300 || rec->data.profiles[i].voltage_mv > 48000) return false;
-        if (rec->data.profiles[i].current_ma < 500 || rec->data.profiles[i].current_ma > 5000) return false;
+        if (rec.data.profiles[i].voltage_mv < 3300 || rec.data.profiles[i].voltage_mv > 48000) return false;
+        if (rec.data.profiles[i].current_ma < 500 || rec.data.profiles[i].current_ma > 5000) return false;
     }
 
-    g_settings = rec->data;
+    g_settings = rec.data;
     return true;
 }
 
@@ -151,7 +159,6 @@ void settings_init(void)
 {
     settings_set_defaults();
 
-    /* Load from Flash if present and valid; otherwise persist defaults */
     if (!settings_load()) {
         settings_save();
     }
@@ -161,13 +168,22 @@ void settings_init(void)
     buzzer_set_mode(g_settings.buzzer_mode);
 }
 
+bool settings_factory_reset(void)
+{
+    settings_set_defaults();
+    Backlight_Set(g_settings.lcd_backlight_pct);
+    ws2812b_set_brightness(g_settings.ws2812b_bright_pct);
+    buzzer_set_mode(g_settings.buzzer_mode);
+    return settings_save();
+}
+
 void settings_handle_power_knob(uint8_t item_idx, int8_t delta)
 {
     if (delta == 0) return;
 
     switch (item_idx) {
         case SETTING_PWR_OTP: {
-            int16_t v = g_settings.otp_threshold_c + (delta * 5);
+            int16_t v = (int16_t)(g_settings.otp_threshold_c + (delta * 5));
             if (v < 45) v = 45;
             if (v > 85) v = 85;
             g_settings.otp_threshold_c = v;
@@ -181,14 +197,14 @@ void settings_handle_power_knob(uint8_t item_idx, int8_t delta)
             break;
         }
         case SETTING_PWR_OCP_WARN: {
-            int16_t v = (int16_t)g_settings.ocp_warn_pct + (delta * 5);
+            int16_t v = (int16_t)((int16_t)g_settings.ocp_warn_pct + (delta * 5));
             if (v < 50) v = 50;
             if (v > 95) v = 95;
             g_settings.ocp_warn_pct = (uint8_t)v;
             break;
         }
         case SETTING_PWR_VBUS_TRIM: {
-            int32_t v = (int32_t)g_settings.vbus_trim_mv + (delta * 10); /* 10 mV = 0.01V */
+            int32_t v = (int32_t)g_settings.vbus_trim_mv + (delta * 10);
             if (v < -2000) v = -2000;
             if (v > 2000) v = 2000;
             g_settings.vbus_trim_mv = (int16_t)v;
@@ -205,7 +221,7 @@ void settings_handle_disp_knob(uint8_t item_idx, int8_t delta)
 
     switch (item_idx) {
         case SETTING_DISP_BACKLIGHT: {
-            int16_t v = (int16_t)g_settings.lcd_backlight_pct + (delta * 5);
+            int16_t v = (int16_t)((int16_t)g_settings.lcd_backlight_pct + (delta * 5));
             if (v < 10) v = 10;
             if (v > 100) v = 100;
             g_settings.lcd_backlight_pct = (uint8_t)v;
@@ -213,7 +229,7 @@ void settings_handle_disp_knob(uint8_t item_idx, int8_t delta)
             break;
         }
         case SETTING_DISP_WS2812B: {
-            int16_t v = (int16_t)g_settings.ws2812b_bright_pct + (delta * 5);
+            int16_t v = (int16_t)((int16_t)g_settings.ws2812b_bright_pct + (delta * 5));
             if (v < 0) v = 0;
             if (v > 100) v = 100;
             g_settings.ws2812b_bright_pct = (uint8_t)v;
@@ -221,7 +237,7 @@ void settings_handle_disp_knob(uint8_t item_idx, int8_t delta)
             break;
         }
         case SETTING_DISP_BEEP: {
-            int8_t v = (int8_t)g_settings.buzzer_mode + delta;
+            int8_t v = (int8_t)((int8_t)g_settings.buzzer_mode + delta);
             if (v < 0) v = 2;
             else if (v > 2) v = 0;
             g_settings.buzzer_mode = (uint8_t)v;
@@ -251,4 +267,3 @@ void settings_handle_profile_knob(uint8_t prof_idx, uint8_t edit_field, int8_t d
         g_settings.profiles[prof_idx].current_ma = (uint16_t)c;
     }
 }
-

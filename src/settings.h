@@ -9,7 +9,7 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
-#define SETTINGS_MAIN_COUNT 5
+#define SETTINGS_MAIN_COUNT 6
 #define CUSTOM_PROFILE_COUNT 10
 
 /* Main Categories Menu */
@@ -17,8 +17,9 @@ typedef enum {
     SETTING_MAIN_POWER    = 0,
     SETTING_MAIN_DISP     = 1,
     SETTING_MAIN_PROFILES = 2,
-    SETTING_MAIN_INFO     = 3,
-    SETTING_MAIN_EXIT     = 4
+    SETTING_MAIN_ABOUT    = 3,
+    SETTING_MAIN_RESET    = 4,
+    SETTING_MAIN_EXIT     = 5
 } setting_main_item_t;
 
 /* "Power" Category Items */
@@ -40,14 +41,19 @@ typedef enum {
     SETTING_DISP_COUNT     = 4
 } setting_disp_item_t;
 
-/* "Additional info" Category Items */
+/* "About" Submenu Items */
 typedef enum {
-    SETTING_INFO_FW_VER    = 0,
-    SETTING_INFO_CHIP      = 1,
-    SETTING_INFO_ADAPTER   = 2,
-    SETTING_INFO_BACK      = 3,
-    SETTING_INFO_COUNT     = 4
-} setting_info_item_t;
+    SETTING_ABOUT_ADAPTER = 0,
+    SETTING_ABOUT_BACK    = 1,
+    SETTING_ABOUT_COUNT   = 2
+} setting_about_item_t;
+
+/* "Factory Reset" Submenu Items */
+typedef enum {
+    SETTING_RESET_CANCEL  = 0,
+    SETTING_RESET_CONFIRM = 1,
+    SETTING_RESET_COUNT   = 2
+} setting_reset_item_t;
 
 typedef struct {
     uint16_t voltage_mv;          /* 3300 .. 21000 mV (or up to 48000 mV) */
@@ -69,6 +75,7 @@ extern psu_settings_t g_settings;
 
 void settings_init(void);
 void settings_set_defaults(void);
+bool settings_factory_reset(void);
 bool settings_save(void);
 bool settings_load(void);
 void settings_handle_power_knob(uint8_t item_idx, int8_t delta);

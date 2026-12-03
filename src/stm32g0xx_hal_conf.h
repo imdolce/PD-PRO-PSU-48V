@@ -19,6 +19,7 @@ extern "C" {
 #define HAL_DMA_MODULE_ENABLED
 #define HAL_FLASH_MODULE_ENABLED
 #define HAL_EXTI_MODULE_ENABLED
+#define HAL_IWDG_MODULE_ENABLED
 
 /* ---- Oscillator values ---- */
 #define HSE_VALUE            8000000U
@@ -76,6 +77,9 @@ extern "C" {
 #endif
 #ifdef HAL_EXTI_MODULE_ENABLED
  #include "stm32g0xx_hal_exti.h"
+#endif
+#ifdef HAL_IWDG_MODULE_ENABLED
+ #include "stm32g0xx_hal_iwdg.h"
 #endif
 
 /* ---- Assert ---- */

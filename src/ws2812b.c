@@ -2,13 +2,13 @@
 #include "ws2812b.h"
 #include "system_init.h"
 #include "settings.h"
+#include "analog.h"
 
 static uint8_t s_ws_bright_pct = 50;
 
 void ws2812b_init(void)
 {
     s_ws_bright_pct = 50;
-    /* Ensure output pin is low and settled */
     HAL_GPIO_WritePin(WS2812B_PORT, WS2812B_PIN, GPIO_PIN_RESET);
     ws2812b_set_color(0, 0, 0);
 }
@@ -28,17 +28,14 @@ __attribute__((noinline, optimize("O3")))
 void ws2812b_set_color(uint8_t r, uint8_t g, uint8_t b)
 {
     /* Apply master brightness scaling */
-    r = (uint8_t)(((uint16_t)r * s_ws_bright_pct) / 100);
-    g = (uint8_t)(((uint16_t)g * s_ws_bright_pct) / 100);
-    b = (uint8_t)(((uint16_t)b * s_ws_bright_pct) / 100);
+    r = (uint8_t)(((uint16_t)r * s_ws_bright_pct) / 100U);
+    g = (uint8_t)(((uint16_t)g * s_ws_bright_pct) / 100U);
+    b = (uint8_t)(((uint16_t)b * s_ws_bright_pct) / 100U);
 
     /* WS2812B expects GRB order, MSB first */
     uint32_t grb = ((uint32_t)g << 16) | ((uint32_t)r << 8) | b;
 
-    /* Disable interrupts during the ~30us transmission to prevent timing distortion */
-    __disable_irq();
-
-    /* Reset pulse low before transfer */
+    /* Reset pulse low BEFORE transfer — interrupts stay enabled here */
     WS2812B_PORT->BSRR = (uint32_t)WS2812B_PIN << 16;
     for (volatile uint32_t d = 0; d < 800; d++) {
         __asm__ volatile("nop");
@@ -47,8 +44,12 @@ void ws2812b_set_color(uint8_t r, uint8_t g, uint8_t b)
     register uint32_t bsrr_addr = (uint32_t)&(WS2812B_PORT->BSRR);
     register uint32_t pin_set   = (uint32_t)WS2812B_PIN;
     register uint32_t pin_rst   = (uint32_t)WS2812B_PIN << 16;
-    register uint32_t data      = grb << 8; /* align 24 bits to MSB */
+    register uint32_t data      = grb << 8;
     register uint32_t bits      = 24;
+
+    /* Mask interrupts ONLY for the ~30 us bit-bang burst */
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
 
     __asm__ volatile (
         ".syntax unified                 \n"
@@ -93,44 +94,39 @@ void ws2812b_set_color(uint8_t r, uint8_t g, uint8_t b)
         : "cc", "memory"
     );
 
-    /* Reset pulse low after transfer (>100us low) to latch colors into LED */
     WS2812B_PORT->BSRR = (uint32_t)WS2812B_PIN << 16;
+    if (!primask) __enable_irq();
+
+    /* Latch reset low AFTER transfer — interrupts enabled */
     for (volatile uint32_t d = 0; d < 800; d++) {
         __asm__ volatile("nop");
     }
-
-    __enable_irq();
 }
 
 void ws2812b_update_status(uint32_t now_ms, uint32_t vbus_mv, int32_t current_ma,
                            int16_t temp_c10, bool is_pps_tune, bool is_epr_mode,
-                           bool load_on, uint32_t vin_adc_mv)
+                           bool load_on, uint32_t vin_adc_mv, bool fault_latched)
 {
-    /* 1. Fault Conditions:
-     * Over-Temperature (> otp_threshold_c) or Over-Current (> ocp_limit_ma).
-     * Under-Voltage (<4.0V) is ONLY evaluated when the load switch is ON,
-     * or on the input sense ADC rail, because INA226/INA238 sits on the output
-     * side of the load switch and naturally reads 0V when load is OFF!
-     */
-    uint32_t ocp_limit = (uint32_t)g_settings.ocp_limit_ma;
-    uint32_t ocp_warn = (ocp_limit * g_settings.ocp_warn_pct) / 100;
-    int16_t otp_limit_c10 = g_settings.otp_threshold_c * 10;
+    uint32_t ocp_limit    = (uint32_t)g_settings.ocp_limit_ma;
+    uint32_t ocp_warn     = (ocp_limit * g_settings.ocp_warn_pct) / 100UL;
+    int16_t  otp_limit_10 = (int16_t)(g_settings.otp_threshold_c * 10);
 
-    bool uv_fault = load_on ? (vbus_mv < 4000) : (vin_adc_mv > 0 && vin_adc_mv < 4000);
-    bool is_fault = (temp_c10 > otp_limit_c10) || (load_on && current_ma > (int32_t)ocp_limit) || uv_fault;
+    bool ntc_fault = (temp_c10 <= -200 || temp_c10 == ANALOG_NTC_FAULT_TEMP);
+    bool uv_fault  = load_on ? (vbus_mv < 3000UL) : (vin_adc_mv > 0UL && vin_adc_mv < 3800UL);
+    bool is_fault  = fault_latched || ntc_fault || (temp_c10 >= otp_limit_10) ||
+                     (load_on && current_ma >= (int32_t)ocp_limit) || uv_fault;
 
     if (is_fault) {
-        if ((now_ms / 250) & 1) {
+        if ((now_ms / 250UL) & 1UL) {
             ws2812b_set_color(60, 0, 0); /* Bright Red Flashing */
         } else {
-            ws2812b_set_color(0, 0, 0);  /* OFF */
+            ws2812b_set_color(0, 0, 0);
         }
         return;
     }
 
-    /* 2. Overcurrent Threshold Warning: current reaches ocp_warn_pct of limit */
     if (load_on && current_ma >= (int32_t)ocp_warn) {
-        if ((now_ms / 300) & 1) {
+        if ((now_ms / 300UL) & 1UL) {
             ws2812b_set_color(50, 25, 0); /* Warning Amber Flashing */
         } else {
             ws2812b_set_color(10, 5, 0);
@@ -138,37 +134,27 @@ void ws2812b_update_status(uint32_t now_ms, uint32_t vbus_mv, int32_t current_ma
         return;
     }
 
-    /* 2. Determine representative voltage:
-     * When load switch is OFF, use the USB-C input rail voltage (vin_adc_mv)
-     * so the LED correctly reflects the active negotiated USB-PD voltage tier!
-     */
     uint32_t effective_v = load_on ? vbus_mv : vin_adc_mv;
 
-    /* 3. PPS / AVS Dynamic Tuning Mode -> Breathing / Pulsing Amber */
     if (is_pps_tune) {
-        uint32_t phase = now_ms % 1200;
-        uint8_t bright = (phase < 600) ? (6 + (phase * 44) / 600) : (50 - ((phase - 600) * 44) / 600);
-        uint8_t r = bright;
-        uint8_t g = (bright * 5) / 8;
-        ws2812b_set_color(r, g, 0);
+        uint32_t phase  = now_ms % 1200UL;
+        uint8_t  bright = (uint8_t)((phase < 600UL) ? (6UL + (phase * 44UL) / 600UL)
+                                                    : (50UL - ((phase - 600UL) * 44UL) / 600UL));
+        ws2812b_set_color(bright, (uint8_t)((bright * 5U) / 8U), 0);
         return;
     }
 
-    /* 4. Color by Voltage Tier (Solid bright if load_on, slightly softer if in standby) */
-    uint8_t scale = load_on ? 100 : 50;
+    uint8_t scale = load_on ? 100U : 45U;
 
-    /* EPR High Voltage (28V — 48V) -> Solid Purple / Magenta */
-    if (is_epr_mode || effective_v >= 24000) {
-        ws2812b_set_color((45 * scale) / 100, 0, (45 * scale) / 100);
+    if (is_epr_mode || effective_v >= 24000UL) {
+        ws2812b_set_color((uint8_t)((45U * scale) / 100U), 0, (uint8_t)((45U * scale) / 100U));
         return;
     }
 
-    /* Mid-Voltage PD (9V — 20V) -> Solid Cyan / Green */
-    if (effective_v > 7000) {
-        ws2812b_set_color(0, (40 * scale) / 100, (35 * scale) / 100);
+    if (effective_v > 7000UL) {
+        ws2812b_set_color(0, (uint8_t)((40U * scale) / 100U), (uint8_t)((35U * scale) / 100U));
         return;
     }
 
-    /* Standard Voltage (<= 5V) -> Solid Blue */
-    ws2812b_set_color(0, 0, (45 * scale) / 100);
+    ws2812b_set_color(0, 0, (uint8_t)((45U * scale) / 100U));
 }
